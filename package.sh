@@ -16,7 +16,7 @@ ditto -x -k "dist/$base-macOS-arm64.zip" "$tmp/test"
 bundle="$tmp/test/TinyASR Dictation.app/Contents"
 bin="$bundle/MacOS/TinyASRDictation"
 codesign --verify --strict "$tmp/test/TinyASR Dictation.app"
-lipo -verify_arch arm64 "$bin"
+lipo "$bin" -verify_arch arm64
 for file in LICENSE LICENSE-SILERO THIRD_PARTY_NOTICES.md; do
   cmp "$file" "$bundle/Resources/$file"
 done
@@ -33,7 +33,7 @@ src="$tmp/$base"
 mkdir -p "$src/engine" "$src/models"
 git archive HEAD | tar -xf - -C "$src"
 engine="${TINYASR_ENGINE:-$PWD/.build/tinyasr}"
-git -C "$engine" archive HEAD Cargo.toml LICENSE README.md include src | tar -xf - -C "$src/engine"
+git -C "$engine" ls-files -z -- Cargo.toml LICENSE README.md include src | git -C "$engine" checkout-index --prefix="$src/engine/" -z --stdin
 git -C "$engine" rev-parse HEAD > "$src/ENGINE_REVISION"
 cp models/en-ru-uk.tzf.gz models/silero_vad.onnx.gz "$src/models/"
 COPYFILE_DISABLE=1 tar -czf "dist/$base-corresponding-source.tar.gz" -C "$tmp" "$base"
