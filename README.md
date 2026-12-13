@@ -29,6 +29,8 @@ The build installs into `~/Applications` by default. Change the destination with
 
 Open `~/Applications/TinyASR Dictation.app`. The app appears in the Dock and opens its model library. Closing the window removes TinyASR from the Dock and keeps Fn dictation running. Restore the window and Dock icon from **ASR → Open TinyASR**. Use **Command Q** to quit.
 
+For hands-free dictation, press **Fn + Shift** in either order and release both keys. While holding Fn, tap Shift to toggle hands-free mode on or off. Release Fn with the lock on to keep recording or with it off to finish. Press **Fn** again or tap a key such as **Space** or **Return** to finish. Only Fn is consumed. Other keys reach the focused app immediately, so Return can send the live draft. When a typing key stops external dictation, final corrections go to the clipboard to avoid editing the changed draft. This also works in **Test**. The recording time limit still applies.
+
 Allow Microphone and Accessibility access in the **Permissions** page. Focus a composer, hold **Fn**, speak, and release Fn to finish. The app inserts words as you speak and revises its own text. It never submits the message. Typing, clicking, changing focus, or moving the cursor in a readable editor interrupts insertion. The final transcript is also copied to the clipboard.
 
 ChatGPT and Codex use keyboard insertion because their Accessibility values do not reliably reflect visible content. Other inputs use readable text and cursor positions when available. Fn's normal Globe action is suppressed while the app runs.
@@ -36,6 +38,14 @@ ChatGPT and Codex use keyboard insertion because their Accessibility values do n
 ## Test transcription
 
 Open **Test**, type a draft, place the cursor or select text, then hold **Fn** or click **Start test**. Speak, watch the live text change, then release **Fn** or click **Stop** to finalize. The test uses the selected model, language, decoding settings and recording limit. The button needs microphone access only. Fn also requires Accessibility. Test mode never types into other applications or automatically changes the clipboard. **Copy** copies the displayed text. **Clear** removes it. Each test inserts at the caret or replaces the selection. The draft is read-only while recording. Silence preserves the draft. Leaving the page, minimizing or closing the window, or hiding the app stops the test.
+
+## Import a local model
+
+Choose **Models → Import…** and select one or more trusted TinyASR `.tzf` or `.tzf.gz` files. The app validates each file and keeps an independent, unpacked copy in `~/Library/Application Support/TinyASR Dictation/models/Imported`. You can move or delete the original after import. A generic .tgz archive is unsupported.
+
+Imported models appear first with an **Imported** label. Click **Select** to switch. Importing the same name and contents again reuses the copy. A different model with the same name receives a numbered suffix. GitHub updates leave imported models alone.
+
+Click the pencil on an imported model card, enter a title, then choose **Save**. GitHub models always use their original titles. Custom titles are stored locally and searchable. Renaming leaves filenames, active selection and update tracking intact. Choose **Use default** and **Save** to reset a title.
 
 ## Choose and update models
 
@@ -48,7 +58,7 @@ The **Models** page lists recognizer files from `dkaraush/tinyasr/models`. Insta
 
 A progress bar shows received bytes, total size, and percentage across all pages. **Cancel** stops the transfer and keeps your installed model and selection. Cancellation ends when verification begins.
 
-The library checks GitHub when opened. Installed models remain usable offline. The catalog is cached for offline browsing. Model changes are disabled during dictation. Switching models resets the language setting to automatic, and the language picker follows the loaded model's languages.
+The library checks GitHub when opened. Installed models remain usable offline. The catalog is cached for offline browsing. Model changes are disabled during dictation. Each model starts on Automatic and remembers its own language selection across switches and restarts.
 
 Downloads use an immutable repository revision and are verified against GitHub's blob hash and size. Decompression and engine validation happen before replacement. A corrupted download or an unsupported model format leaves the working model file intact. If a future model needs a newer TinyASR engine, the app reports the load error rather than installing it.
 

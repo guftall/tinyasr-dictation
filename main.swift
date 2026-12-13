@@ -421,11 +421,43 @@ final class StreamingInsertion {
     }
 }
 
+struct FnGesture {
+    enum Action { case start, lockChanged, finish, passThrough }
+    private(set) var down = false
+    private(set) var active = false
+    private(set) var locked = false
+
+    mutating func fn(_ pressed: Bool, shift: Bool = false) -> Action? {
+        guard pressed != down else { return nil }
+        down = pressed
+        if !pressed { return active && !locked ? finish() : nil }
+        if locked { return finish() }
+        active = true
+        locked = shift
+        return .start
+    }
+
+    mutating func shiftPressed() -> Action? {
+        guard down, active else { return nil }
+        locked.toggle()
+        return .lockChanged
+    }
+
+    mutating func finish() -> Action {
+        active = false
+        locked = false
+        return .finish
+    }
+}
+
 final class FnShortcut {
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
-    private var held = false
-    var onHold: ((Bool) -> Void)?
+    private var gesture = FnGesture()
+    var locked: Bool { gesture.locked }
+    var onAction: ((FnGesture.Action) -> Void)?
+    var isRecording: (() -> Bool)?
+    func clearGesture() { _ = gesture.finish() }
     var onTyping: (() -> Void)?
     var enabled: Bool { tap != nil }
     func start() -> Bool {
@@ -441,20 +473,48 @@ final class FnShortcut {
         CGEvent.tapEnable(tap: tap, enable: true)
         return true
     }
-    private func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
+    fileprivate func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            held = false
-            DispatchQueue.main.async { self.onHold?(false) }
+            gesture = FnGesture()
+            onAction?(.finish)
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             return Unmanaged.passUnretained(event)
         }
-        if type == .flagsChanged && event.getIntegerValueField(.keyboardEventKeycode) == 63 {
-            let down = event.flags.contains(.maskSecondaryFn)
-            if down != held { held = down; DispatchQueue.main.async { self.onHold?(down) } }
-            return nil
+        guard event.getIntegerValueField(.eventSourceUserData) != syntheticEventTag else {
+            return Unmanaged.passUnretained(event)
         }
-        if event.getIntegerValueField(.eventSourceUserData) != syntheticEventTag &&
-            (type == .keyDown || type == .leftMouseDown || type == .rightMouseDown) {
+        let key = event.getIntegerValueField(.keyboardEventKeycode)
+        if type == .flagsChanged {
+            if key == 63 {
+                if let action = gesture.fn(event.flags.contains(.maskSecondaryFn), shift: event.flags.contains(.maskShift)) {
+                    if action == .start && isRecording?() == true { onAction?(gesture.finish()) }
+                    else { onAction?(action) }
+                }
+                return nil
+            }
+            let modifier: CGEventFlags
+            switch key {
+            case 56, 60: modifier = .maskShift
+            case 54, 55: modifier = .maskCommand
+            case 58, 61: modifier = .maskAlternate
+            case 59, 62: modifier = .maskControl
+            case 57: modifier = .maskAlphaShift
+            default: return Unmanaged.passUnretained(event)
+            }
+            if event.flags.contains(modifier) || key == 57 {
+                if modifier == .maskShift, gesture.down {
+                    if let action = gesture.shiftPressed() { onAction?(action) }
+                } else if gesture.active || isRecording?() == true {
+                    clearGesture()
+                    onAction?(.passThrough)
+                }
+            }
+        } else if type == .keyDown {
+            if gesture.active || isRecording?() == true {
+                clearGesture()
+                onAction?(.passThrough)
+            } else { DispatchQueue.main.async { self.onTyping?() } }
+        } else if type == .leftMouseDown || type == .rightMouseDown {
             DispatchQueue.main.async { self.onTyping?() }
         }
         return Unmanaged.passUnretained(event)
@@ -476,16 +536,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var recognizer: Recognizer?
     private var stream: RecognitionStream?
     private let worker = DispatchQueue(label: "tinyasr.recognition", qos: .userInitiated)
-    private var desiredRecording = false
+    private var desiredRecording = false {
+        didSet { if !desiredRecording { shortcut.clearGesture() } }
+    }
     private var starting = false
     private var finishing = false
-    private var held = false
     private var testingWithFn = false
     private var holdGeneration = 0
     private var recordingID = UUID()
     private var lastTranscript = ""
     private var insertionFailure: String?
-    private var language = UserDefaults.standard.string(forKey: "language") ?? "en,ru,uk"
     private var permissionTimer: Timer?
     private var limitTimer: Timer?
     private let toggleItem = NSMenuItem(title: "Start streaming (hold Fn)", action: #selector(toggle), keyEquivalent: "")
@@ -516,7 +576,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "Quit TinyASR Dictation", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         item.menu = menu
-        shortcut.onHold = { [weak self] down in self?.fnChanged(down) }
+        shortcut.isRecording = { [weak self] in self?.desiredRecording == true }
+        shortcut.onAction = { [weak self] action in self?.fnChanged(action) }
         shortcut.onTyping = { [weak self] in self?.userInterrupted() }
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             guard let self, AXIsProcessTrusted() else { return }
@@ -606,8 +667,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 case .success(let recognizer):
                     self.recognizer = recognizer
                     UserDefaults.standard.set(name, forKey: "selectedModel")
-                    UserDefaults.standard.set("", forKey: "language")
-                    self.language = ""
                     completion(.success(recognizer.languages))
                 case .failure(let error): completion(.failure(error))
                 }
@@ -653,7 +712,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         testingWithFn = withFn
         library.testing = true
         library.beginTestDraft()
-        language = UserDefaults.standard.string(forKey: "language") ?? ""
         startRecording(test: true)
     }
     private func stopTest() {
@@ -661,31 +719,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         desiredRecording = false
         stop()
     }
-    private func fnChanged(_ down: Bool) {
-        if library.testing {
-            if !down && testingWithFn { held = false; stopTest() }
-            return
-        }
-        held = down
-        holdGeneration += 1
-        if down {
+    private func fnChanged(_ action: FnGesture.Action) {
+        switch action {
+        case .finish, .passThrough:
+            // A forwarded keystroke can immediately edit or submit the live draft.
+            if action == .passThrough { insertion?.cancel() }
+            holdGeneration += 1
+            desiredRecording = false
+            stop()
+        case .lockChanged:
+            if microphone != nil { indicator.setLocked(shortcut.locked); listeningStatus() }
+        case .start:
+            guard !desiredRecording, !starting, !finishing, !library.testing else {
+                shortcut.clearGesture()
+                return
+            }
+            holdGeneration += 1
             let generation = holdGeneration
             let test = library.testPageVisible && window?.isKeyWindow == true
             DispatchQueue.main.asyncAfter(deadline: .now() + UserDefaults.standard.double(forKey: "holdDelay")) {
-                guard self.held, generation == self.holdGeneration else { return }
+                guard generation == self.holdGeneration else { return }
                 if test {
                     if self.library.testPageVisible && self.window?.isKeyWindow == true { self.startTest(withFn: true) }
+                    if !self.desiredRecording { self.shortcut.clearGesture() }
                     return
                 }
                 self.desiredRecording = true
                 self.begin()
             }
-        } else { desiredRecording = false; stop() }
+        }
+    }
+    private func listeningStatus() {
+        let mode = library.testing ? "Listening" : "Streaming into input"
+        let hint = shortcut.locked ? "press any key to finish" :
+            (library.testing && !testingWithFn ? "click Stop to finish" : "release Fn to finish")
+        statusItem.title = "\(mode) · \(hint)"
+        writeRuntimeStatus()
     }
     private func userInterrupted() {
         guard !library.testing else { return }
         holdGeneration += 1
-        guard microphone != nil || starting else { return }
+        guard microphone != nil || starting else { shortcut.clearGesture(); return }
         insertion?.cancel()
         desiredRecording = false
         stop()
@@ -697,9 +771,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if desiredRecording { begin() } else { stop() }
     }
     private func begin() {
-        guard library.busyModel == nil else { return }
-        language = UserDefaults.standard.string(forKey: "language") ?? ""
-        guard toggleItem.isEnabled, !starting, !finishing, microphone == nil else { return }
+        guard library.busyModel == nil else { desiredRecording = false; return }
+        guard toggleItem.isEnabled, !starting, !finishing, microphone == nil else { desiredRecording = false; return }
         guard AXIsProcessTrusted() else { desiredRecording = false; requestAccessibility(); return }
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: startRecording()
@@ -720,6 +793,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let target = targetPID ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
         guard desiredRecording, test || target == NSWorkspace.shared.frontmostApplication?.processIdentifier else {
             starting = false
+            desiredRecording = false
             return
         }
         if !test && focusedElement() == nil && attempt < 8 {
@@ -752,7 +826,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let id = UUID()
             recordingID = id
-            let selectedLanguage = language
+            let selectedLanguage = library.language
             worker.async {
                 let result = Result { try RecognitionStream(recognizer: self.recognizer!, language: selectedLanguage, format: format) }
                 DispatchQueue.main.async {
@@ -789,10 +863,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                     } catch { DispatchQueue.main.async { self.failRecording(error, id: id) } }
                                 }
                             }
-                            self.indicator.start(statusButton: self.item.button)
-                            self.statusItem.title = test ? (self.testingWithFn ? "Listening · release Fn to finish" : "Listening · click Stop to finish") : "Streaming into input · release Fn to finish"
+                            self.indicator.start(statusButton: self.item.button, locked: self.shortcut.locked)
                             self.toggleItem.title = "Stop streaming"
-                            self.writeRuntimeStatus()
+                            self.listeningStatus()
                             self.limitTimer = Timer.scheduledTimer(withTimeInterval: max(120, UserDefaults.standard.double(forKey: "recordingLimit")), repeats: false) { _ in self.desiredRecording = false; self.stop() }
                         } catch { self.microphone = nil; self.stream = nil; self.desiredRecording = false; self.showError(error.localizedDescription) }
                     }
@@ -945,9 +1018,158 @@ func streamFile(_ url: URL, language: String, emitUpdates: Bool) throws -> Strin
     return final
 }
 
-if CommandLine.arguments.contains("--test-composer") {
+if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--validate-model" {
+    do {
+        _ = try Recognizer(path: URL(fileURLWithPath: CommandLine.arguments[2]))
+        exit(0)
+    } catch { exit(1) }
+} else if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--test-model-import" {
+    do {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("Imported")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let raw = root.appendingPathComponent("Example.tzf")
+        let compressed = raw.appendingPathExtension("gz")
+        try fm.copyItem(at: URL(fileURLWithPath: CommandLine.arguments[2]), to: compressed)
+        try ModelLibrary.copyModel(compressed, into: folder)
+        try fm.removeItem(at: compressed)
+        let stored = folder.appendingPathComponent("Example.tzf")
+        try fm.copyItem(at: stored, to: raw)
+        try ModelLibrary.copyModel(raw, into: folder)
+        try fm.removeItem(at: raw)
+        let models = try ModelLibrary.importedModels(in: folder)
+        precondition(models.count == 1 && models[0].isImported && models[0].title == "Example")
+        precondition(ModelLibrary.path(for: models[0].name) == ModelLibrary.imports.appendingPathComponent("Example.tzf"))
+        try Data("invalid".utf8).write(to: raw)
+        do {
+            try ModelLibrary.copyModel(raw, into: folder)
+            throw DictationError.message("Invalid import was accepted")
+        } catch DictationError.message(let message) where message.contains("could not load") {}
+        let files = try fm.contentsOfDirectory(atPath: folder.path)
+        precondition(files == ["Example.tzf"])
+        try fm.removeItem(at: raw)
+        try fm.copyItem(at: stored, to: raw)
+        try fm.removeItem(at: stored)
+        try ModelLibrary.copyModel(raw, into: folder)
+        try fm.removeItem(at: raw)
+        let loaded = try Recognizer(path: stored)
+        let suite = "TinyASR-rename-test-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let catalogModel = RemoteModel(name: "en-fa.tzf.gz", sha: "", size: 1)
+        defaults.set([catalogModel.name: "Old alias"], forKey: "modelDisplayTitles")
+        let library = ModelLibrary(preferences: defaults)
+        library.models = [catalogModel]
+        library.selected = catalogModel.name
+        precondition(library.selectedTitle == catalogModel.title)
+        library.rename(catalogModel, to: "New alias")
+        precondition(library.title(for: catalogModel) == catalogModel.title)
+        precondition(library.visibleModels(search: "alias").isEmpty)
+        print("PASS: catalog names ignore saved aliases and reject renaming")
+        let other = RemoteModel(name: "Imported/Example (2).tzf", sha: "", size: 1)
+        library.rename(models[0], to: "  فارسی / English  ")
+        library.rename(other, to: "Work")
+        let reopened = ModelLibrary(preferences: defaults)
+        reopened.models = models + [other]
+        reopened.selected = models[0].name
+        precondition(reopened.selectedTitle == "فارسی / English")
+        precondition(reopened.visibleModels(search: "Work").first?.name == other.name)
+        reopened.rename(models[0], to: models[0].title)
+        precondition(reopened.selectedTitle == "Example" && reopened.title(for: other) == "Work")
+        print("PASS: independent custom titles, persistence, search, reset")
+        print("PASS: compressed and raw imports, duplicate, invalid file, reload after source removal", loaded.languages)
+    } catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }
+} else if CommandLine.arguments.contains("--test-fn") {
+    var g = FnGesture()
+    for shiftFirst in [true, false] {
+        precondition(g.fn(true, shift: shiftFirst) == .start)
+        if !shiftFirst { precondition(g.shiftPressed() == .lockChanged) }
+        precondition(g.fn(false) == nil && g.locked)
+        precondition(g.fn(true) == .finish)
+        precondition(g.fn(false) == nil && !g.active)
+    }
+    precondition(g.fn(true) == .start)
+    precondition(g.fn(false) == .finish)
+    precondition(g.fn(true, shift: true) == .start)
+    precondition(g.finish() == .finish)
+    precondition(g.fn(false) == nil && !g.locked)
+    let shortcut = FnShortcut()
+    var actions: [FnGesture.Action] = []
+    shortcut.onAction = { actions.append($0) }
+    func simulate(_ type: CGEventType, _ key: CGKeyCode, _ flags: CGEventFlags = [], synthetic: Bool = false, repeatKey: Bool = false) -> Bool {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: type != .keyUp)!
+        event.flags = flags
+        if synthetic { event.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag) }
+        if repeatKey { event.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+        return shortcut.handle(type, event) == nil
+    }
+    for count in [2, 3] {
+        precondition(simulate(.flagsChanged, 63, .maskSecondaryFn))
+        for tap in 1...count {
+            let shift: CGKeyCode = tap == 2 ? 60 : 56
+            precondition(!simulate(.flagsChanged, shift, [.maskShift, .maskSecondaryFn]))
+            precondition(!simulate(.flagsChanged, shift, .maskSecondaryFn))
+            precondition(shortcut.locked == (tap % 2 == 1))
+        }
+        precondition(simulate(.flagsChanged, 63))
+        if count == 3 {
+            precondition(shortcut.locked)
+            precondition(simulate(.flagsChanged, 63, .maskSecondaryFn))
+            precondition(simulate(.flagsChanged, 63))
+        }
+        precondition(actions == [.start] + Array(repeating: .lockChanged, count: count) + [.finish])
+        actions.removeAll()
+    }
+    for key: CGKeyCode in [36, 49, 0] {
+        actions.removeAll()
+        precondition(simulate(.flagsChanged, 63, .maskSecondaryFn))
+        precondition(!simulate(.flagsChanged, 60, [.maskShift, .maskSecondaryFn]))
+        precondition(simulate(.flagsChanged, 63, .maskShift))
+        precondition(!simulate(.flagsChanged, 60))
+        precondition(!simulate(.flagsChanged, 56, .maskShift, synthetic: true))
+        precondition(!simulate(.keyDown, 123, synthetic: true))
+        precondition(shortcut.locked)
+        precondition(!simulate(.keyDown, key))
+        precondition(!simulate(.keyDown, key, repeatKey: true))
+        precondition(!simulate(.keyUp, key))
+        precondition(!simulate(.keyDown, key))
+        precondition(actions == [.start, .lockChanged, .passThrough])
+    }
+    print("PASS: hold, repeated Shift toggles, both chord orders, Fn stop, forwarded Return, Space, letter, repeats and synthetic edits")
+} else if CommandLine.arguments.contains("--test-composer") {
     _ = NSApplication.shared
-    let library = ModelLibrary()
+    let suite = "TinyASR-language-test-" + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set("en", forKey: "language")
+    let library = ModelLibrary(preferences: defaults)
+    library.languages = ["en", "ru", "uk"]
+    precondition(library.language == "en")
+    let first = library.selected
+    let second = "Imported/second.tzf"
+    library.selected = second
+    library.languages = ["en", "fa"]
+    precondition(library.language.isEmpty)
+    library.language = "fa"
+    library.selected = first
+    library.languages = ["en", "ru", "uk"]
+    precondition(library.language == "en")
+    let reopened = ModelLibrary(preferences: defaults)
+    reopened.selected = second
+    reopened.languages = ["en"]
+    precondition(reopened.language.isEmpty)
+    reopened.languages = ["en", "fa"]
+    precondition(reopened.language == "fa")
+    reopened.language = ""
+    let reset = ModelLibrary(preferences: defaults)
+    reset.languages = ["en", "fa"]
+    reset.selected = second
+    precondition(reset.language.isEmpty)
+    reset.selected = first
+    precondition(reset.language == "en")
+    print("PASS: language migration, independent models, relaunch, fallback and Automatic")
     let editor = NSTextView()
     library.composer = editor
     let clipboard = NSPasteboard.general.changeCount

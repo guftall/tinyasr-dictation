@@ -17,6 +17,7 @@ bundle="$tmp/test/TinyASR Dictation.app/Contents"
 bin="$bundle/MacOS/TinyASRDictation"
 codesign --verify --strict "$tmp/test/TinyASR Dictation.app"
 lipo "$bin" -verify_arch arm64
+"$bin" --test-model-import models/en-ru-uk.tzf.gz
 for file in LICENSE LICENSE-SILERO THIRD_PARTY_NOTICES.md; do
   cmp "$file" "$bundle/Resources/$file"
 done

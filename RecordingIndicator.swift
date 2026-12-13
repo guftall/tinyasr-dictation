@@ -5,6 +5,9 @@ final class RecordingIndicator: NSView {
     private var bars: [CALayer] = []
     private var panel: NSPanel?
     private let wing = CALayer()
+    private let lock = CAShapeLayer()
+    private let lockWidth: CGFloat = 18
+    private var locked = false
     private var transition = 0
 
     static func level(_ samples: UnsafeBufferPointer<Float>) -> CGFloat {
@@ -16,7 +19,8 @@ final class RecordingIndicator: NSView {
 
     static let preferenceKey = "showRecordingWaveform"
 
-    func start(statusButton: NSStatusBarButton?) {
+    func start(statusButton: NSStatusBarButton?, locked: Bool) {
+        self.locked = locked
         let enabled = UserDefaults.standard.object(forKey: Self.preferenceKey) as? Bool ?? true
         transition += 1
         if enabled {
@@ -30,7 +34,7 @@ final class RecordingIndicator: NSView {
         guard panel == nil, let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main else { return }
         let left = screen.auxiliaryTopLeftArea
         let besideNotch = left != nil && screen.safeAreaInsets.top > 0
-        let width: CGFloat = besideNotch ? 86 : 68
+        let width: CGFloat = (besideNotch ? 86 : 68) + lockWidth
         let height = besideNotch ? screen.safeAreaInsets.top : 28
         let x = besideNotch ? left!.maxX + 18 - width : screen.frame.midX - width / 2
         let rect = NSRect(x: x, y: screen.frame.maxY - height, width: width, height: height)
@@ -67,13 +71,35 @@ final class RecordingIndicator: NSView {
             wing.addSublayer(bar)
             bars.append(bar)
         }
+        let path = CGMutablePath()
+        path.addRoundedRect(in: CGRect(x: 0, y: 0, width: 10, height: 7.5), cornerWidth: 2, cornerHeight: 2)
+        path.move(to: CGPoint(x: 1.5, y: 7))
+        path.addLine(to: CGPoint(x: 1.5, y: 9.5))
+        path.addArc(center: CGPoint(x: 5, y: 9.5), radius: 3.5, startAngle: .pi, endAngle: 0, clockwise: true)
+        path.addLine(to: CGPoint(x: 8.5, y: 7))
+        path.addLine(to: CGPoint(x: 7, y: 7))
+        path.addArc(center: CGPoint(x: 5, y: 9.5), radius: 2, startAngle: 0, endAngle: .pi, clockwise: false)
+        path.addLine(to: CGPoint(x: 3, y: 7))
+        path.closeSubpath()
+        lock.path = path
+        lock.fillColor = NSColor(red: 0.79, green: 0.72, blue: 1, alpha: 1).cgColor
+        lock.bounds = CGRect(x: 0, y: 0, width: 10, height: 13)
+        lock.position = CGPoint(x: 74, y: height / 2)
+        if layer?.isGeometryFlipped == true { lock.setAffineTransform(CGAffineTransform(scaleX: 1, y: -1)) }
+        wing.addSublayer(lock)
         CATransaction.commit()
         panel = overlay
         overlay.orderFrontRegardless()
     }
 
+    func setLocked(_ locked: Bool) {
+        guard panel != nil, self.locked != locked else { return }
+        self.locked = locked
+        animate(opening: true)
+    }
+
     private func animate(opening: Bool) {
-        let target = opening ? bounds.width : 0
+        let target = opening ? bounds.width - (locked ? 0 : lockWidth) : 0
         let current = wing.presentation()?.bounds.width ?? wing.bounds.width
         let generation = transition
         CATransaction.begin()
@@ -84,6 +110,7 @@ final class RecordingIndicator: NSView {
                 self.dismiss()
             }
         }
+        if opening { lock.isHidden = !locked }
         wing.bounds.size.width = target
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             let slide = CABasicAnimation(keyPath: "bounds.size.width")
@@ -106,7 +133,7 @@ final class RecordingIndicator: NSView {
     private func dismiss() {
         wing.removeAllAnimations()
         wing.removeFromSuperlayer()
-        bars.forEach { $0.removeFromSuperlayer() }
+        wing.sublayers = nil
         bars.removeAll()
         panel?.orderOut(nil)
         panel?.contentView = nil

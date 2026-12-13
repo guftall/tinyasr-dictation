@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import CryptoKit
+import UniformTypeIdentifiers
 import AVFoundation
 import ApplicationServices
 
@@ -9,9 +10,12 @@ struct RemoteModel: Codable, Identifiable {
     let sha: String
     let size: Int
     var id: String { name }
-    var code: String { String(name.dropLast(7)) }
+    var isImported: Bool { name.hasPrefix("Imported/") }
+    var filename: String { (name as NSString).lastPathComponent }
+    var code: String { isImported ? String(filename.dropLast(4)) : String(name.dropLast(7)) }
     var title: String {
-        code.split(separator: "-").map { Locale.current.localizedString(forLanguageCode: String($0)) ?? String($0).uppercased() }.joined(separator: " · ")
+        if isImported { return code }
+        return code.split(separator: "-").map { Locale.current.localizedString(forLanguageCode: String($0)) ?? String($0).uppercased() }.joined(separator: " · ")
     }
 }
 struct ModelManifest: Codable {
@@ -28,7 +32,7 @@ struct GitTree: Decodable {
 final class ModelLibrary: ObservableObject {
     static let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/TinyASR Dictation/models", isDirectory: true)
     static var selectedName: String { UserDefaults.standard.string(forKey: "selectedModel") ?? "en-ru-uk.tzf.gz" }
-    static func path(for name: String) -> URL { directory.appendingPathComponent(String(name.dropLast(3))) }
+    static func path(for name: String) -> URL { directory.appendingPathComponent(name.hasSuffix(".gz") ? String(name.dropLast(3)) : name) }
     static var selectedPath: URL {
         let local = path(for: selectedName)
         if FileManager.default.fileExists(atPath: local.path) { return local }
@@ -58,11 +62,24 @@ final class ModelLibrary: ObservableObject {
     var testPageVisible = false
     var startTest: (() -> Void)?
     var stopTest: (() -> Void)?
+    private let preferences: UserDefaults
+    @Published private var customTitles: [String: String]
+    func title(for model: RemoteModel) -> String { customTitles[model.name] ?? model.title }
+    var selectedTitle: String {
+        customTitles[selected] ?? (imported + models).first { $0.name == selected }?.title ?? selected
+    }
+    func rename(_ model: RemoteModel, to title: String) {
+        guard model.isImported else { return }
+        let value = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        customTitles[model.name] = value.isEmpty || value == model.title ? nil : value
+        preferences.set(customTitles, forKey: "modelDisplayTitles")
+    }
     func visibleModels(search: String) -> [RemoteModel] {
-        let matches = models.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) || $0.name.localizedCaseInsensitiveContains(search) }
+        let matches = (imported + models).filter { search.isEmpty || title(for: $0).localizedCaseInsensitiveContains(search) || $0.title.localizedCaseInsensitiveContains(search) || $0.name.localizedCaseInsensitiveContains(search) }
         let groups = Dictionary(grouping: matches, by: installed)
         return groups[true, default: []] + groups[false, default: []]
     }
+    @Published private(set) var imported: [RemoteModel] = []
     @Published var models: [RemoteModel] = []
     @Published var selected = ModelLibrary.selectedName
     @Published var checking = false
@@ -82,6 +99,18 @@ final class ModelLibrary: ObservableObject {
     @Published var runtimeStatus = "Loading recognition engine…"
     @Published var engineBusy = true
     @Published var languages: [String] = []
+    @Published private var modelLanguages: [String: String]
+    var language: String {
+        get {
+            guard let code = modelLanguages[selected], languages.contains(code) else { return "" }
+            return code
+        }
+        set {
+            guard newValue.isEmpty || languages.contains(newValue) else { return }
+            modelLanguages[selected] = newValue.isEmpty ? nil : newValue
+            preferences.set(modelLanguages, forKey: "modelLanguages")
+        }
+    }
     @Published var accessibility = AXIsProcessTrusted()
     @Published var microphone = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     var onSelect: ((String, @escaping (Result<[String], Error>) -> Void) -> Void)?
@@ -90,9 +119,22 @@ final class ModelLibrary: ObservableObject {
     private var timer: Timer?
     private let manifestURL = directory.appendingPathComponent("installed.json")
     private let catalogURL = directory.appendingPathComponent("catalog.json")
-    init() {
+    init(preferences: UserDefaults = .standard) {
+        self.preferences = preferences
+        if let saved = preferences.dictionary(forKey: "modelLanguages") as? [String: String] {
+            modelLanguages = saved
+        } else {
+            let previous = preferences.string(forKey: "language") ?? ""
+            let migrated = previous.isEmpty ? [:] : [Self.selectedName: previous]
+            modelLanguages = migrated
+            preferences.set(migrated, forKey: "modelLanguages")
+        }
+        let savedTitles = preferences.dictionary(forKey: "modelDisplayTitles") as? [String: String] ?? [:]
+        customTitles = savedTitles.filter { $0.key.hasPrefix("Imported/") }
         do {
             try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: Self.imports, withIntermediateDirectories: true)
+            imported = try Self.importedModels(in: Self.imports)
             if let data = try? Data(contentsOf: manifestURL) { manifest = try JSONDecoder().decode(ModelManifest.self, from: data) }
             if let data = try? Data(contentsOf: catalogURL) { models = try JSONDecoder().decode([RemoteModel].self, from: data) }
             revision = UserDefaults.standard.string(forKey: "catalogRevision") ?? ""
@@ -146,6 +188,96 @@ final class ModelLibrary: ObservableObject {
             } catch { self.error = error.localizedDescription }
         }
     }
+    static var imports: URL { directory.appendingPathComponent("Imported", isDirectory: true) }
+
+    static func importedModels(in folder: URL) throws -> [RemoteModel] {
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey], options: .skipsHiddenFiles)
+        return try files.filter { $0.pathExtension == "tzf" }.compactMap { url in
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values.isRegularFile == true, let size = values.fileSize else { return nil }
+            return RemoteModel(name: "Imported/" + url.lastPathComponent, sha: "", size: size)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    static func copyModel(_ source: URL, into folder: URL) throws {
+        let fm = FileManager.default
+        let file = source.resolvingSymlinksInPath()
+        let compressed = file.lastPathComponent.lowercased().hasSuffix(".tzf.gz")
+        let raw = compressed ? file.deletingPathExtension() : file
+        guard raw.pathExtension.lowercased() == "tzf",
+              try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+            throw DictationError.message("Choose a TinyASR .tzf or .tzf.gz file.")
+        }
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let staging = folder.appendingPathComponent(".\(UUID().uuidString).tmp")
+        defer { try? fm.removeItem(at: staging) }
+        if compressed {
+            try unpack(file, to: staging)
+        } else {
+            try fm.copyItem(at: file, to: staging)
+        }
+        let validator = Process()
+        validator.executableURL = Bundle.main.executableURL!
+        validator.arguments = ["--validate-model", staging.path]
+        validator.standardError = FileHandle.nullDevice
+        try validator.run()
+        validator.waitUntilExit()
+        guard validator.terminationStatus == 0 else {
+            throw DictationError.message("TinyASR could not load this file. Choose a compatible .tzf model.")
+        }
+        let base = String(raw.deletingPathExtension().lastPathComponent.drop(while: { $0 == "." }))
+        guard !base.isEmpty else { throw DictationError.message("Choose a model with a filename.") }
+        var index = 1
+        while true {
+            let suffix = index == 1 ? "" : " (\(index))"
+            let destination = folder.appendingPathComponent(base + suffix + ".tzf")
+            if !fm.fileExists(atPath: destination.path) {
+                try fm.moveItem(at: staging, to: destination)
+                return
+            }
+            if fm.contentsEqual(atPath: staging.path, andPath: destination.path) { return }
+            index += 1
+        }
+    }
+
+    func importModels(_ urls: [URL]) {
+        guard busyModel == nil, !engineBusy else { return }
+        busyModel = "Imported/"
+        error = nil
+        Task { @MainActor in
+            defer { busyModel = nil }
+            do {
+                let (copies, failures) = try await Task.detached(priority: .userInitiated) {
+                    var failures: [String] = []
+                    for url in urls {
+                        do { try Self.copyModel(url, into: Self.imports) }
+                        catch { failures.append("\(url.lastPathComponent) — \(error.localizedDescription)") }
+                    }
+                    return (try Self.importedModels(in: Self.imports), failures)
+                }.value
+                imported = copies
+                if !failures.isEmpty { error = failures.joined(separator: "\n") }
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private static func unpack(_ source: URL, to staging: URL) throws {
+        guard FileManager.default.createFile(atPath: staging.path, contents: nil) else {
+            throw DictationError.message("Could not create a temporary model file.")
+        }
+        let output = try FileHandle(forWritingTo: staging)
+        defer { try? output.close() }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/gzip")
+        process.arguments = ["-dc", source.path]
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw DictationError.message("Could not unpack this model. Your installed model was kept.") }
+        try output.synchronize()
+    }
+
     static func validate(_ response: URLResponse) throws {
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -154,9 +286,13 @@ final class ModelLibrary: ObservableObject {
     }
     func select(_ model: RemoteModel) {
         guard busyModel == nil, !engineBusy else { return }
-        if !installed(model) { download(model); return }
+        if !installed(model) {
+            if model.isImported { error = "This copy is missing. Import the model again." }
+            else { download(model) }
+            return
+        }
         busyModel = model.name
-        activity = "Loading \(model.title)…"
+        activity = "Loading \(self.title(for: model))…"
         activate(model)
     }
     private func activate(_ model: RemoteModel) {
@@ -176,7 +312,7 @@ final class ModelLibrary: ObservableObject {
         guard busyModel == nil, !engineBusy, !checking else { return }
         guard !revision.isEmpty else { check(); return }
         busyModel = model.name
-        activity = "Downloading \(model.title)…"
+        activity = "Downloading \(self.title(for: model))…"
         error = nil
         let commit = revision
         let id = UUID()
@@ -202,7 +338,7 @@ final class ModelLibrary: ObservableObject {
                 try JSONEncoder().encode(updated).write(to: self.manifestURL, options: .atomic)
                 self.manifest = updated
                 // Download and update both end by selecting the validated model.
-                self.activity = "Loading \(model.title)…"
+                self.activity = "Loading \(self.title(for: model))…"
                 self.activate(model)
             } catch {
                 if !Task.isCancelled { self.error = error.localizedDescription }
@@ -246,20 +382,7 @@ final class ModelLibrary: ObservableObject {
         guard sha == model.sha else { throw DictationError.message("Model verification failed. Your installed model was kept.") }
         let staging = directory.appendingPathComponent(".\(UUID().uuidString).tzf")
         defer { try? FileManager.default.removeItem(at: staging) }
-        guard FileManager.default.createFile(atPath: staging.path, contents: nil) else {
-            throw DictationError.message("Could not create a temporary model file.")
-        }
-        let output = try FileHandle(forWritingTo: staging)
-        defer { try? output.close() }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/gzip")
-        process.arguments = ["-dc", temporary.path]
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw DictationError.message("Could not unpack this model. Your installed model was kept.") }
-        try output.synchronize()
+        try unpack(temporary, to: staging)
         // New formats must load successfully before replacing a working model.
         _ = try Recognizer(path: staging)
         let destination = path(for: model.name)
@@ -309,7 +432,8 @@ struct LibraryWindow: View {
     @ObservedObject var library: ModelLibrary
     @State private var section = "Models"
     @State private var search = ""
-    @AppStorage("language") private var language = ""
+    @State private var renaming: RemoteModel?
+    @State private var newTitle = ""
     @AppStorage("beamWidth") private var beam = 4
     @AppStorage(RecordingIndicator.preferenceKey) private var showRecordingWaveform = true
     @AppStorage("holdDelay") private var holdDelay = 0.15
@@ -344,6 +468,23 @@ struct LibraryWindow: View {
                     }
                     Spacer()
                     if section == "Models" {
+                        Button {
+                            let panel = NSOpenPanel()
+                            panel.title = "Import a TinyASR model"
+                            panel.message = "Choose .tzf or .tzf.gz files. TinyASR keeps its own copies."
+                            panel.prompt = "Import"
+                            panel.allowsMultipleSelection = true
+                            panel.allowedContentTypes = [UTType(filenameExtension: "tzf") ?? .data, .gzip]
+                            panel.begin { response in
+                                guard response == .OK, !panel.urls.isEmpty else { return }
+                                search = ""
+                                library.importModels(panel.urls)
+                            }
+                        } label: {
+                            Label(library.busyModel == "Imported/" ? "Importing…" : "Import…", systemImage: "square.and.arrow.down")
+                        }
+                        .disabled(library.engineBusy || library.busyModel != nil)
+                        .accessibilityIdentifier("import-model")
                         Button { library.check() } label: { Label(library.checking ? "Checking…" : "Check for updates", systemImage: "arrow.clockwise") }
                             .disabled(library.checking || library.busyModel != nil)
                             .accessibilityIdentifier("check-model-updates")
@@ -383,11 +524,29 @@ struct LibraryWindow: View {
             }.background(Color(nsColor: .windowBackgroundColor))
         }.frame(minWidth: 860, minHeight: 580)
         .task { library.check() }
+        .sheet(item: $renaming) { model in
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Rename model").font(.title2.bold())
+                Text(model.filename).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                TextField("Model title", text: $newTitle).textFieldStyle(.roundedBorder)
+                HStack {
+                    Button("Use default") { newTitle = model.title }
+                    Spacer()
+                    Button("Cancel") { renaming = nil }.keyboardShortcut(.cancelAction)
+                    Button("Save") {
+                        library.rename(model, to: newTitle)
+                        renaming = nil
+                        search = ""
+                    }.keyboardShortcut(.defaultAction)
+                        .disabled(newTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }.padding(24).frame(width: 420)
+        }
     }
     private var subtitle: String {
         switch section {
         case "Models": return "Choose the languages you speak. Download once, dictate offline."
-        case "Test": return "Place the cursor in your draft. Hold Fn to dictate and release to finish."
+        case "Test": return "Hold Fn or press Fn + Shift for hands-free dictation. Press any key to finish."
         case "Dictation": return "Fine-tune recognition and the hold-to-talk shortcut."
         default: return "Allow microphone recording and text insertion into your apps."
         }
@@ -405,7 +564,7 @@ struct LibraryWindow: View {
                 TextField("Search languages or model name", text: $search).textFieldStyle(.plain)
             }.padding(11).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
             if let checked = library.lastChecked {
-                Text("Checked \(checked.formatted(date: .abbreviated, time: .shortened)) · \(library.models.count) models")
+                Text("Checked \(checked.formatted(date: .abbreviated, time: .shortened)) · \(library.models.count + library.imported.count) models")
                     .font(.caption).foregroundStyle(.secondary)
             }
             ScrollView {
@@ -414,7 +573,7 @@ struct LibraryWindow: View {
                         modelCard(model)
                     }
                 }.padding(.bottom, 8)
-            }
+            }.id(library.imported.map(\.id))
         }.padding(22)
     }
     private func modelCard(_ model: RemoteModel) -> some View {
@@ -426,11 +585,12 @@ struct LibraryWindow: View {
             Image(systemName: active ? "waveform.circle.fill" : "waveform.circle")
                 .font(.system(size: 34)).foregroundStyle(active ? Color.accentColor : .secondary)
             VStack(alignment: .leading, spacing: 6) {
-                HStack { Text(model.title).font(.headline); if active { Text("Selected").font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor) } }
-                Text(model.name).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                HStack { Text(library.title(for: model)).help(library.title(for: model)).font(.headline).lineLimit(1).truncationMode(.middle); if active { Text("Selected").font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor) } }
+                Text(model.filename).lineLimit(1).truncationMode(.middle).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
                 HStack(spacing: 10) {
-                    Text(ByteCountFormatter.string(fromByteCount: Int64(model.size), countStyle: .file) + " download")
-                    if downloaded { Label("On this Mac", systemImage: "checkmark.circle") }
+                    Text(ByteCountFormatter.string(fromByteCount: Int64(model.size), countStyle: .file) + (model.isImported ? "" : " download"))
+                    if model.isImported { Label("Imported", systemImage: "folder") }
+                    else if downloaded { Label("On this Mac", systemImage: "checkmark.circle") }
                     if update { Text("Update available").foregroundStyle(.orange) }
                 }.font(.caption).foregroundStyle(.secondary)
                 if busy { Text(library.activity).font(.caption).foregroundStyle(Color.accentColor) }
@@ -438,24 +598,31 @@ struct LibraryWindow: View {
             Spacer(minLength: 10)
             if busy { ProgressView().controlSize(.small) }
             else {
+                if model.isImported {
+                    Button {
+                        newTitle = library.title(for: model)
+                        renaming = model
+                    } label: { Label("Rename", systemImage: "pencil").labelStyle(.iconOnly) }
+                        .help("Rename model")
+                }
                 if update {
                     Button("Update") { library.download(model) }.accessibilityIdentifier("update-\(model.code)")
                 }
                 if !active || !downloaded {
-                    Button(downloaded ? "Select" : "Download & select") { library.select(model) }
+                    Button(downloaded || model.isImported ? "Select" : "Download & select") { library.select(model) }
                         .buttonStyle(.borderedProminent).accessibilityIdentifier("select-\(model.code)")
                 } else { Image(systemName: "checkmark").foregroundStyle(Color.accentColor).padding(8) }
             }
         }.padding(18).background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
             .overlay(RoundedRectangle(cornerRadius: 14).stroke(active ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.07), lineWidth: 1))
-            .disabled(library.busyModel != nil || library.engineBusy || library.checking)
+            .disabled(library.busyModel != nil || library.engineBusy || (library.checking && !downloaded))
     }
     private var testPage: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Label(library.selected, systemImage: "waveform")
+                Label(library.selectedTitle, systemImage: "waveform").lineLimit(1).truncationMode(.middle)
                 Spacer()
-                Text(language.isEmpty ? "Automatic" : language.uppercased())
+                Text(library.language.isEmpty ? "Automatic" : library.language.uppercased())
                 Text(beam == 1 ? "Greedy" : "Beam \(beam)")
             }.font(.callout).foregroundStyle(.secondary)
             TestComposer(library: library)
@@ -485,7 +652,7 @@ struct LibraryWindow: View {
     private var dictation: some View {
         Form {
             Section("Recognition") {
-                Picker("Language", selection: $language) {
+                Picker("Language", selection: $library.language) {
                     Text("Automatic · all model languages").tag("")
                     ForEach(library.languages, id: \.self) { code in Text(Locale.current.localizedString(forLanguageCode: code) ?? code).tag(code) }
                 }
@@ -497,7 +664,8 @@ struct LibraryWindow: View {
                 Text("Changes apply to your next recording.").font(.caption).foregroundStyle(.secondary)
             }
             Section("Hold to talk") {
-                LabeledContent("Shortcut", value: "Hold Fn, release to finish")
+                LabeledContent("Push to talk", value: "Hold Fn, release to finish")
+                LabeledContent("Hands-free", value: "Fn + Shift, press any key to finish")
                 Slider(value: $holdDelay, in: 0.05...0.6, step: 0.05) { Text("Hold delay") }
                 Text("Start after \(Int(holdDelay * 1000)) milliseconds").font(.caption).foregroundStyle(.secondary)
                 Picker("Recording limit", selection: $recordingLimit) {
