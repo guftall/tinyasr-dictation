@@ -2,7 +2,13 @@
 
 Hold **Fn** to dictate into the focused editor on macOS. Speech recognition runs on your Mac using [TinyASR](https://github.com/dkaraush/tinyasr). The app shows partial results as you speak and revises them in place. It never presses Return to submit a message.
 
-This independent SwiftUI and AppKit project is distributed as source. It is not affiliated with TinyASR, Apple, OpenAI or T3 Code.
+This independent SwiftUI and AppKit project is available as source and as a community macOS build. It is not affiliated with TinyASR, Apple, OpenAI or T3 Code.
+
+## Install on Apple silicon
+
+Download the **macOS-arm64.zip** from [GitHub Releases](https://github.com/guftall/tinyasr-dictation/releases/latest) for macOS 15 or later. Extract it and move TinyASR Dictation to Applications. Use the accompanying SHA256SUMS to check the download with `shasum -a 256`.
+
+These automated builds use an ad hoc signature and are not notarized by Apple. Gatekeeper may block the app and Accessibility permission may need renewal after updates. For a stable local identity, build from source. Never upload personal signing keys to this repository.
 
 ## Build from source
 
@@ -17,7 +23,7 @@ SIGNING_IDENTITY="Your code signing identity" ./build.sh
 open "$HOME/Applications/TinyASR Dictation.app"
 ```
 
-The build installs into `~/Applications` by default. Change the destination with `APP_DIR`. The first build needs internet access. [prepare.sh](prepare.sh) fetches a sparse checkout of the pinned engine and verifies SHA-256 digests for the two compressed model resources before building. Run `./prepare.sh` alone to fetch dependencies. Use `TINYASR_ENGINE` to point to a clean checkout at the pinned revision. No developer credentials, signing files or prebuilt app are included.
+The build installs into `~/Applications` by default. Change the destination with `APP_DIR`. The first build needs internet access. [prepare.sh](prepare.sh) fetches a sparse checkout of the pinned engine and verifies SHA-256 digests for the two compressed model resources before building. Run `./prepare.sh` alone to fetch dependencies. Use `TINYASR_ENGINE` to point to a clean checkout at the pinned revision. The source checkout includes no developer credentials or signing files.
 
 ## Use the app
 
@@ -87,6 +93,12 @@ The running app writes readiness and permission status, without transcript text,
 ### Test download cancellation
 
 With English/Persian installed and the GitHub catalog cached, run `"$HOME/Applications/TinyASR Dictation.app/Contents/MacOS/TinyASRDictation" --test-download-cancel`. This starts a real download with a deliberately invalid hash, cancels after observing partial progress, and compares the installed file and manifest with their original bytes.
+
+## Continuous integration and releases
+
+Pull requests, pushes to main and manual runs build the arm64 app and test streaming speech recognition from the extracted ZIP. Only pushing a version tag matching the bundle version (for example `v2.0.0`) publishes a release. The workflow uses the repository token with write access only in the release job.
+
+The corresponding-source tarball includes the app source, a snapshot of the pinned engine in `engine/`, its revision in `ENGINE_REVISION`, and the two original compressed model inputs. The standard build fetches the same engine revision from GitHub. GitHub’s automatically generated source archives contain only the app repository.
 
 ## License and credits
 

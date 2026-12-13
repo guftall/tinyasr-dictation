@@ -1,0 +1,58 @@
+name: macOS build and release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      APP_DIR: ${{ github.workspace }}/.build/output
+      SIGNING_IDENTITY: '-'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and verify Apple silicon app
+        run: |
+          test "$(uname -m)" = arm64
+          ./build.sh
+          ./package.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: macos-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: macos-arm64
+          path: dist
+      - name: Verify and publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "TinyASR Dictation $GITHUB_REF_NAME" \
+            --notes 'Download the macOS-arm64 ZIP for Apple silicon running macOS 15 or later. Extract it and move TinyASR Dictation to Applications. This community build is ad hoc signed and has no Apple notarization. Gatekeeper may block opening it. Upgrades may require renewing Accessibility permission. The corresponding-source archive contains the app, pinned TinyASR engine, original model inputs and license notices. SHA256SUMS covers both archives.' \
+            TinyASR-*.zip TinyASR-*.tar.gz SHA256SUMS
