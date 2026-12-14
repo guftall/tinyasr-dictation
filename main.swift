@@ -138,6 +138,12 @@ final class Microphone {
     private let engine = AVAudioEngine()
     private let gate = NSLock()
     private var accepting = false
+    private var paused = false
+    func setPaused(_ value: Bool) {
+        gate.lock()
+        paused = value
+        gate.unlock()
+    }
     var format: AVAudioFormat { engine.inputNode.outputFormat(forBus: 0) }
     func start(onBuffer: @escaping (AVAudioPCMBuffer) -> Void) throws {
         let input = engine.inputNode
@@ -148,7 +154,7 @@ final class Microphone {
         input.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
             self.gate.lock()
             defer { self.gate.unlock() }
-            guard self.accepting,
+            guard self.accepting, !self.paused,
                   let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return }
             copy.frameLength = buffer.frameLength
             let source = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
@@ -230,6 +236,9 @@ private func selectBackwards(_ characters: Int) {
 
 // Owns one range, and stops immediately if the user edits or moves the caret.
 final class StreamingInsertion {
+    private let originalAppPID: pid_t?
+    private let t3Window: AXUIElement?
+    private var backgroundPID: pid_t?
     private let element: AXUIElement
     private let prefix: String
     private let suffix: String
@@ -257,7 +266,9 @@ final class StreamingInsertion {
         AXUIElementGetPid(element, &pid)
         // ChatGPT exposes a value and range, but its value after paste does not
         // reliably represent the visible composer. Use the keyboard path there.
-        let keyboardOnly = ["com.openai.chat", "com.openai.codex"].contains(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "")
+        let keyboardApps = ["com.openai.chat", "com.openai.codex"]
+        let keyboardOnly = keyboardApps.contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "") ||
+            keyboardApps.contains(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "")
         let valid = !keyboardOnly && value != nil && selection != nil && selection!.location >= 0 && selection!.length >= 0 && selection!.location + selection!.length <= (value! as NSString).length
         let role = attribute(element, kAXRoleAttribute) as? String ?? ""
         guard valid || [kAXTextAreaRole, kAXTextFieldRole, kAXComboBoxRole].contains(role) else {
@@ -266,6 +277,13 @@ final class StreamingInsertion {
         readableSelection = valid
         let initialValue = valid ? value! : ""
         let range = valid ? selection! : CFRange(location: 0, length: 0)
+        // An embedded editor can belong to a helper process. Compare apps and fields separately.
+        originalAppPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if valid, pid == originalAppPID, role == kAXTextAreaRole,
+           NSRunningApplication(processIdentifier: pid)?.bundleURL?.lastPathComponent == "T3 Code (Beta).app",
+           let window = attribute(element, kAXWindowAttribute), CFGetTypeID(window) == AXUIElementGetTypeID() {
+            t3Window = (window as! AXUIElement)
+        } else { t3Window = nil }
         self.element = element
         originalRange = range
         prefix = (initialValue as NSString).substring(to: range.location)
@@ -277,13 +295,83 @@ final class StreamingInsertion {
     private var expectedSelection: CFRange {
         hasInserted ? CFRange(location: originalRange.location + (inserted as NSString).length, length: 0) : originalRange
     }
+    private var resumeAfter: TimeInterval = 0
+    private var retryScheduled = false
+    private var buffered = false
+    private var deferredUntil: TimeInterval?
+    var onDeferred: (() -> Void)?
+    var onDeferredEnd: ((Bool) -> Void)?
+    var onBuffering: ((Bool) -> Void)?
+    func navigationStarted() {
+        if selecting && backgroundPID == nil { interrupt("Navigation interrupted a correction."); return }
+        resumeAfter = ProcessInfo.processInfo.systemUptime + 0.25
+    }
+    private func t3TargetIsCurrent(_ pid: pid_t) -> Bool {
+        guard let t3Window, let window = attribute(AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute),
+              CFEqual(window, t3Window), let owner = attribute(element, kAXWindowAttribute),
+              CFEqual(owner, t3Window), (attribute(element, kAXFocusedAttribute) as? Bool) == true else { return false }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+            guard let current = focusedElement() else { return false }
+            return CFEqual(current, element)
+        }
+        return true
+    }
+
+    // Keep an entire correction on one route, even if the user switches back mid-edit.
+    private func sendToT3(_ pid: pid_t, key: CGKeyCode, flags: CGEventFlags = [], character: Unicode.Scalar? = nil) {
+        for down in [true, false] {
+            guard let event = CGEvent(keyboardEventSource: typingSource, virtualKey: key, keyDown: down) else { continue }
+            event.flags = flags
+            event.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
+            if let character {
+                let units = Array(String(character).utf16)
+                event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+            }
+            event.postToPid(pid)
+        }
+    }
+
     private func stillFocused() -> Bool {
+        if let backgroundPID { return t3TargetIsCurrent(backgroundPID) }
         guard let focused = focusedElement() else { return false }
         return CFEqual(focused, element)
     }
+    private func waitForEditor() -> Bool {
+        backgroundPID = nil
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if let pid = originalAppPID, let front, (front != pid || deferredUntil != nil), t3TargetIsCurrent(pid) {
+            backgroundPID = pid
+        }
+        let waiting = backgroundPID == nil && (deferredUntil != nil || front != originalAppPID ||
+            ProcessInfo.processInfo.systemUptime < resumeAfter || !stillFocused())
+        if buffered != waiting {
+            buffered = waiting
+            onBuffering?(buffered)
+        }
+        guard waiting else { return false }
+        if let completion = finishHandler {
+            guard t3Window != nil, onDeferred != nil else {
+                interrupt("Return to the original field to retry.")
+                return true
+            }
+            finishHandler = nil
+            deferredUntil = ProcessInfo.processInfo.systemUptime + 120
+            onDeferred?()
+            completion()
+        }
+        if !retryScheduled {
+            retryScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.retryScheduled = false
+                self?.drain()
+            }
+        }
+        return true
+    }
     private func unchanged() -> Bool {
-        if !readableSelection { return stillFocused() }
-        guard stillFocused(), editorText(element) == expectedValue,
+        // The caller has already checked the focused element for this update.
+        if !readableSelection { return true }
+        guard editorText(element) == expectedValue,
               let range = selectedRange(element) else { return false }
         let expected = expectedSelection
         return range.location == expected.location && range.length == expected.length
@@ -299,24 +387,60 @@ final class StreamingInsertion {
         update(text)
     }
     func cancel() {
+        guard !stopped else { return }
         stopped = true
+        if deferredUntil != nil { onDeferredEnd?(false) }
         releaseShift()
         pending = nil
         finishHandler?()
         finishHandler = nil
     }
     private func interrupt(_ reason: String) {
-        cancel()
         onInterruption?(reason)
+        cancel()
+    }
+
+    // Retry only the original, verified range. Never redirect a partial draft to a new field.
+    func retry(_ text: String, completion: @escaping (Bool) -> Void) {
+        backgroundPID = nil
+        guard readableSelection, stillFocused(), unchanged() else { completion(false); return }
+        stopped = false
+        inFlight = false
+        deferredUntil = nil
+        resumeAfter = 0
+        onInterruption = nil
+        onDeferred = nil
+        finish(text) { [weak self] in
+            guard let self else { completion(false); return }
+            completion(self.inserted == text && editorText(self.element) == self.expectedValue)
+        }
+    }
+
+    func restore(completion: @escaping (Bool) -> Void) {
+        guard readableSelection, !stopped else { cancel(); completion(false); return }
+        guard hasInserted || inFlight else { cancel(); completion(true); return }
+        let original = (originalValue as NSString).substring(with: NSRange(location: originalRange.location, length: originalRange.length))
+        onDeferred = nil
+        onInterruption = nil
+        finish(original) { [weak self] in
+            completion(self.map { editorText($0.element) == $0.originalValue } ?? false)
+        }
     }
     private func drain() {
         guard !stopped, !inFlight else { return }
+        if let deadline = deferredUntil, ProcessInfo.processInfo.systemUptime >= deadline {
+            cancel()
+            return
+        }
         guard let text = pending else {
+            if deferredUntil != nil { stopped = true; onDeferredEnd?(true); return }
             if let completion = finishHandler { finishHandler = nil; stopped = true; completion() }
             return
         }
+        if text == inserted { pending = nil; drain(); return }
+        if retryScheduled && finishHandler == nil { return }
+        guard !waitForEditor() else { return }
         pending = nil
-        if text == inserted { drain(); return }
         guard unchanged() else { interrupt("Streaming stopped because focus, text, or cursor changed."); return }
         var replacement = text
         var oldTail = ""
@@ -334,15 +458,20 @@ final class StreamingInsertion {
         } else {
             let range = CFRange(location: originalRange.location + (inserted as NSString).length - (oldTail as NSString).length,
                                 length: (oldTail as NSString).length)
-            selectTail(oldTail.count, expectedRange: range) { self.paste(replacementText, fullText: text) }
+            selectTail(oldTail, expectedRange: range) { self.paste(replacementText, fullText: text) }
         }
     }
     private func releaseShift() {
-        if selecting { postKey(56, down: false, flags: []); selecting = false }
+        if selecting {
+            if backgroundPID == nil { postKey(56, down: false, flags: []) }
+            selecting = false
+        }
     }
-    private func selectTail(_ count: Int, expectedRange: CFRange, completion: @escaping () -> Void) {
-        selecting = true
-        postKey(56, down: true, flags: .maskShift)
+    private func selectTail(_ tail: String, expectedRange: CFRange, completion: @escaping () -> Void) {
+        let count = tail.count
+        let rtl = readableSelection && inserted.unicodeScalars.contains { (0x0590...0x08FF).contains($0.value) }
+        var arrow: CGKeyCode = 123
+        var triedOtherDirection = false
         func step(_ remaining: Int) {
             guard !self.stopped, self.stillFocused(), !self.readableSelection || editorText(self.element) == self.expectedValue else {
                 self.releaseShift()
@@ -350,7 +479,8 @@ final class StreamingInsertion {
                 return
             }
             if remaining > 0 {
-                sendKey(123, flags: .maskShift)
+                if let pid = self.backgroundPID { self.sendToT3(pid, key: arrow, flags: .maskShift) }
+                else { sendKey(arrow, flags: .maskShift) }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.008) { step(remaining - 1) }
             } else {
                 self.releaseShift()
@@ -363,6 +493,14 @@ final class StreamingInsertion {
                     if self.readableSelection {
                         let actual = selectedRange(self.element)
                         guard actual?.location == expectedRange.location, actual?.length == expectedRange.length else {
+                            if retries == 0, rtl, !triedOtherDirection,
+                               actual?.length == 0, actual?.location == self.expectedSelection.location {
+                                // Some editors use visual arrows, others use logical direction.
+                                triedOtherDirection = true
+                                arrow = arrow == 123 ? 124 : 123
+                                beginKeys()
+                                return
+                            }
                             guard retries > 0 else {
                                 self.interrupt("The editor refused the correction selection. Transcript copied on release.")
                                 return
@@ -376,11 +514,52 @@ final class StreamingInsertion {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { verifySelection(5) }
             }
         }
-        step(count)
+        func beginKeys() {
+            selecting = true
+            if backgroundPID == nil { postKey(56, down: true, flags: .maskShift) }
+            step(count)
+        }
+        guard rtl, backgroundPID == nil else { beginKeys(); return }
+        // A logical UTF-16 range also works across mixed Persian and English runs.
+        var range = expectedRange
+        if let value = AXValueCreate(.cfRange, &range),
+           AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                guard !self.stopped else { return }
+                guard self.stillFocused(), editorText(self.element) == self.expectedValue,
+                      let actual = selectedRange(self.element) else {
+                    self.interrupt("Focus or text changed during a correction.")
+                    return
+                }
+                if actual.location == range.location && actual.length == range.length {
+                    completion()
+                } else if actual.location == self.expectedSelection.location && actual.length == 0 {
+                    beginKeys()
+                } else {
+                    self.interrupt("The editor selected an unexpected range.")
+                }
+            }
+        } else {
+            beginKeys()
+        }
     }
     private func paste(_ replacement: String, fullText text: String) {
-        guard !stopped, stillFocused() else { return }
+        guard !stopped else { return }
+        guard stillFocused() else { interrupt("Focus changed during a correction."); return }
         let expected = prefix + text + suffix
+        if let pid = backgroundPID {
+            guard !replacement.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
+                interrupt("Background insertion paused for a control character.")
+                return
+            }
+            if replacement.isEmpty { sendToT3(pid, key: 51) }
+            else {
+                // Chromium drops a combined letter and Persian half-space in one key event.
+                for scalar in replacement.unicodeScalars { sendToT3(pid, key: 0, character: scalar) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { self.settle(text: text, expected: expected, attempt: 0) }
+            return
+        }
         // Chromium can acknowledge AXSelectedText writes without editing its contenteditable.
         // Paste through the editor's normal input path, then verify the actual value.
         if !replacement.isEmpty {
@@ -392,7 +571,21 @@ final class StreamingInsertion {
     }
     private func settle(text: String, expected: String, attempt: Int) {
         guard !stopped else { inFlight = false; return }
-        guard stillFocused() else { inFlight = false; interrupt("Streaming stopped because focus changed."); return }
+        if !stillFocused() {
+            if attempt < 5 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+                    self.settle(text: text, expected: expected, attempt: attempt + 1)
+                }
+                return
+            }
+            guard readableSelection else { interrupt("Could not verify the last paste."); return }
+            // The paste was already sent. Verify its result on return before editing again.
+            inserted = text
+            hasInserted = true
+            inFlight = false
+            drain()
+            return
+        }
         if !readableSelection {
             inserted = text
             hasInserted = true
@@ -438,7 +631,8 @@ struct FnGesture {
     }
 
     mutating func shiftPressed() -> Action? {
-        guard down, active else { return nil }
+        guard active else { return nil }
+        if !down { return locked ? finish() : nil }
         locked.toggle()
         return .lockChanged
     }
@@ -454,15 +648,32 @@ final class FnShortcut {
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var gesture = FnGesture()
+    private var fnHeld = false
+    private var capturedMouse: Int64?
+    private let preferences: UserDefaults
+
+    init(preferences: UserDefaults = .standard) { self.preferences = preferences }
+
+    private func updateTrigger(_ flags: CGEventFlags) {
+        let pressed = fnHeld || capturedMouse != nil
+        if pressed && !gesture.down { alternate = flags.contains(.maskControl) }
+        guard let action = gesture.fn(pressed, shift: flags.contains(.maskShift)) else { return }
+        if action == .start && isRecording?() == true { onAction?(gesture.finish()) }
+        else { onAction?(action) }
+    }
+
+    private(set) var alternate = false
     var locked: Bool { gesture.locked }
     var onAction: ((FnGesture.Action) -> Void)?
     var isRecording: (() -> Bool)?
     func clearGesture() { _ = gesture.finish() }
-    var onTyping: (() -> Void)?
+    var onNavigation: (() -> Void)?
     var enabled: Bool { tap != nil }
     func start() -> Bool {
         if tap != nil { return true }
-        let mask = (CGEventMask(1) << CGEventType.flagsChanged.rawValue) | (CGEventMask(1) << CGEventType.keyDown.rawValue) | (CGEventMask(1) << CGEventType.leftMouseDown.rawValue) | (CGEventMask(1) << CGEventType.rightMouseDown.rawValue)
+        let events: [CGEventType] = [.flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown,
+                                     .otherMouseDown, .otherMouseUp, .otherMouseDragged]
+        let mask = events.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, context in
             guard let context else { return Unmanaged.passUnretained(event) }
             return Unmanaged<FnShortcut>.fromOpaque(context).takeUnretainedValue().handle(type, event)
@@ -475,6 +686,8 @@ final class FnShortcut {
     }
     fileprivate func handle(_ type: CGEventType, _ event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            fnHeld = false
+            capturedMouse = nil
             gesture = FnGesture()
             onAction?(.finish)
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
@@ -483,39 +696,50 @@ final class FnShortcut {
         guard event.getIntegerValueField(.eventSourceUserData) != syntheticEventTag else {
             return Unmanaged.passUnretained(event)
         }
+        if type == .otherMouseDown || type == .otherMouseUp || type == .otherMouseDragged {
+            let button = event.getIntegerValueField(.mouseEventButtonNumber)
+            if type == .otherMouseDown && capturedMouse == nil {
+                let configured = preferences.object(forKey: "dictationMouseButton") as? Int ?? 4
+                guard button >= 3, button == configured, preferences.bool(forKey: "mouseForwardAsFn") else {
+                    return Unmanaged.passUnretained(event)
+                }
+                capturedMouse = button
+                updateTrigger(event.flags)
+            }
+            // Pair the release with its original press even if preferences changed.
+            guard capturedMouse == button else { return Unmanaged.passUnretained(event) }
+            if type == .otherMouseUp {
+                capturedMouse = nil
+                updateTrigger(event.flags)
+            }
+            return nil
+        }
         let key = event.getIntegerValueField(.keyboardEventKeycode)
         if type == .flagsChanged {
             if key == 63 {
-                if let action = gesture.fn(event.flags.contains(.maskSecondaryFn), shift: event.flags.contains(.maskShift)) {
-                    if action == .start && isRecording?() == true { onAction?(gesture.finish()) }
-                    else { onAction?(action) }
-                }
+                fnHeld = event.flags.contains(.maskSecondaryFn)
+                updateTrigger(event.flags)
                 return nil
             }
-            let modifier: CGEventFlags
-            switch key {
-            case 56, 60: modifier = .maskShift
-            case 54, 55: modifier = .maskCommand
-            case 58, 61: modifier = .maskAlternate
-            case 59, 62: modifier = .maskControl
-            case 57: modifier = .maskAlphaShift
-            default: return Unmanaged.passUnretained(event)
+            if (key == 59 || key == 62), gesture.down, event.flags.contains(.maskControl) {
+                alternate = true
             }
-            if event.flags.contains(modifier) || key == 57 {
-                if modifier == .maskShift, gesture.down {
-                    if let action = gesture.shiftPressed() { onAction?(action) }
-                } else if gesture.active || isRecording?() == true {
-                    clearGesture()
-                    onAction?(.passThrough)
-                }
-            }
+            if (key == 56 || key == 60), event.flags.contains(.maskShift),
+               gesture.down || event.flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty,
+               let action = gesture.shiftPressed() { onAction?(action) }
         } else if type == .keyDown {
+            // Wait for the full shortcut before treating a modifier as typing.
+            if (event.flags.contains(.maskCommand) && [48, 50].contains(key)) ||
+               (event.flags.contains(.maskControl) && [123, 124, 125, 126].contains(key)) {
+                onNavigation?()
+                return Unmanaged.passUnretained(event)
+            }
             if gesture.active || isRecording?() == true {
                 clearGesture()
                 onAction?(.passThrough)
-            } else { DispatchQueue.main.async { self.onTyping?() } }
+            }
         } else if type == .leftMouseDown || type == .rightMouseDown {
-            DispatchQueue.main.async { self.onTyping?() }
+            onNavigation?()
         }
         return Unmanaged.passUnretained(event)
     }
@@ -531,8 +755,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var item: NSStatusItem!
     private let shortcut = FnShortcut()
     private let indicator = RecordingIndicator()
+    private let transcriptOverlay = TranscriptOverlay()
+    private let controls = RecordingControls()
+    private var alternateEngine: Recognizer?
+    private var preloadGeneration = 0
+    private var useAlternate = false
+    private var sessionLanguage = ""
+    private var destinationName = ""
+    private var matcher = DictionaryMatcher([])
+    private var recoveryTarget: StreamingInsertion?
+    private var cancelled = false
+    private var previousTranscript = ""
     private var microphone: Microphone?
     private var insertion: StreamingInsertion?
+    private var deferredInsertion: StreamingInsertion?
     private var recognizer: Recognizer?
     private var stream: RecognitionStream?
     private let worker = DispatchQueue(label: "tinyasr.recognition", qos: .userInitiated)
@@ -545,6 +781,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var holdGeneration = 0
     private var recordingID = UUID()
     private var lastTranscript = ""
+    private var buffering = false
     private var insertionFailure: String?
     private var permissionTimer: Timer?
     private var limitTimer: Timer?
@@ -554,6 +791,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         UserDefaults.standard.register(defaults: ["beamWidth": 4, "holdDelay": 0.15, "recordingLimit": 600.0])
         configureMainMenu()
+        library.tools.prune()
+        library.onAlternate = { [weak self] in self?.preloadAlternate() }
+        controls.pause = { [weak self] in
+            guard let self, let mic = self.microphone else { return }
+            self.controls.paused.toggle()
+            mic.setPaused(self.controls.paused)
+            self.listeningStatus()
+        }
+        controls.finish = { [weak self] in self?.fnChanged(.finish) }
+        controls.cancel = { [weak self] in
+            self?.cancelled = true
+            self?.fnChanged(.finish)
+        }
+        controls.copy = { [weak self] in self?.copyTranscript(); self?.dismissRecovery() }
+        controls.dismiss = { [weak self] in self?.dismissRecovery() }
+        controls.retry = { [weak self] in self?.retryTranscript() }
         library.startTest = { [weak self] in self?.startTest() }
         library.stopTest = { [weak self] in self?.stopTest() }
         library.onSelect = { [weak self] name, completion in self?.loadModel(name, completion: completion) }
@@ -578,7 +831,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.menu = menu
         shortcut.isRecording = { [weak self] in self?.desiredRecording == true }
         shortcut.onAction = { [weak self] action in self?.fnChanged(action) }
-        shortcut.onTyping = { [weak self] in self?.userInterrupted() }
+        shortcut.onNavigation = { [weak self] in
+            guard let self, !self.controls.containsMouse else { return }
+            self.insertion?.navigationStarted()
+        }
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             guard let self, AXIsProcessTrusted() else { return }
             if self.shortcut.start() { self.permissionTimer?.invalidate(); self.permissionTimer = nil; self.readyStatus() }
@@ -589,6 +845,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.recognizer = try Recognizer()
                 DispatchQueue.main.async {
                     self.library.languages = self.recognizer?.languages ?? []
+                    self.preloadAlternate()
                     self.toggleItem.isEnabled = true
                     self.readyStatus()
                     if CommandLine.arguments.contains("--test-focused-insertion") {
@@ -668,6 +925,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     self.recognizer = recognizer
                     UserDefaults.standard.set(name, forKey: "selectedModel")
                     completion(.success(recognizer.languages))
+                    self.preloadAlternate()
                 case .failure(let error): completion(.failure(error))
                 }
                 self.toggleItem.isEnabled = true
@@ -675,6 +933,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
     }
+    private func preloadAlternate() {
+        preloadGeneration += 1
+        let generation = preloadGeneration
+        let name = library.alternate
+        alternateEngine = nil
+        library.alternateLanguages = []
+        guard !name.isEmpty else { library.alternateStatus = "Shortcut disabled."; return }
+        guard (library.models + library.imported).contains(where: { $0.name == name && library.installed($0) }) else {
+            library.alternateStatus = "Choose an installed model or download English · Persian in Models."
+            return
+        }
+        library.alternateStatus = "Loading shortcut model…"
+        let existing = name == library.selected ? recognizer : nil
+        worker.async {
+            let engine = existing ?? (try? Recognizer(path: ModelLibrary.path(for: name)))
+            DispatchQueue.main.async {
+                guard self.preloadGeneration == generation else { return }
+                guard let engine else { self.library.alternateStatus = "Could not load shortcut model."; return }
+                self.alternateEngine = engine
+                let languages = engine.languages
+                if !languages.contains(self.library.alternateLanguage) { self.library.alternateLanguage = "" }
+                self.library.alternateLanguages = languages
+                self.library.alternateStatus = "Ready · model loaded in memory"
+                self.writeRuntimeStatus()
+            }
+        }
+    }
+
+    private func dismissRecovery() {
+        recoveryTarget = nil
+        controls.hide()
+    }
+
+    private func retryTranscript() {
+        guard let target = recoveryTarget, !finishing else { return }
+        finishing = true
+        controls.hide()
+        target.retry(lastTranscript) { [weak self] success in
+            guard let self else { return }
+            self.finishing = false
+            if success { self.dismissRecovery(); self.readyStatus() }
+            else { self.controls.recover("Focus the unchanged original draft and retry, or copy the transcript.") }
+        }
+    }
+
     private func readyStatus() {
         guard toggleItem.isEnabled, microphone == nil, !starting, !finishing else { return }
         statusItem.title = shortcut.enabled ? "Ready · hold Fn to stream" : "Enable Accessibility in ASR menu"
@@ -685,7 +988,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         library.engineBusy = microphone != nil || starting || finishing || !toggleItem.isEnabled
         let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/TinyASR Dictation")
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let state: [String: Any] = ["accessibility": AXIsProcessTrusted(), "fnShortcut": shortcut.enabled,
+        let state: [String: Any] = ["alternateReady": alternateEngine != nil, "accessibility": AXIsProcessTrusted(), "fnShortcut": shortcut.enabled,
                                     "microphoneAuthorized": AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
                                     "modelReady": toggleItem.isEnabled, "pid": ProcessInfo.processInfo.processIdentifier,
                                     "status": statusItem.title, "selectedModel": ModelLibrary.selectedName]
@@ -709,6 +1012,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
               AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
         holdGeneration += 1
         desiredRecording = true
+        if !withFn { useAlternate = false }
         testingWithFn = withFn
         library.testing = true
         library.beginTestDraft()
@@ -736,12 +1040,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             holdGeneration += 1
             let generation = holdGeneration
+            let originalApp = NSWorkspace.shared.frontmostApplication?.processIdentifier
             let test = library.testPageVisible && window?.isKeyWindow == true
             DispatchQueue.main.asyncAfter(deadline: .now() + UserDefaults.standard.double(forKey: "holdDelay")) {
                 guard generation == self.holdGeneration else { return }
+                self.useAlternate = self.shortcut.alternate && !self.library.alternate.isEmpty
+                if self.useAlternate && self.alternateEngine == nil {
+                    self.shortcut.clearGesture()
+                    self.showError("Control + Fn needs a ready model in Dictation → Second language.")
+                    return
+                }
                 if test {
                     if self.library.testPageVisible && self.window?.isKeyWindow == true { self.startTest(withFn: true) }
                     if !self.desiredRecording { self.shortcut.clearGesture() }
+                    return
+                }
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == originalApp else {
+                    self.shortcut.clearGesture()
                     return
                 }
                 self.desiredRecording = true
@@ -750,23 +1065,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     private func listeningStatus() {
-        let mode = library.testing ? "Listening" : "Streaming into input"
+        controls.locked = shortcut.locked
+        let mode = library.testing ? "Listening" : insertionFailure != nil ? "Recording to clipboard" :
+            (buffering ? "Recording · return to original field" : "Streaming into input")
         let hint = shortcut.locked ? "press any key to finish" :
             (library.testing && !testingWithFn ? "click Stop to finish" : "release Fn to finish")
-        statusItem.title = "\(mode) · \(hint)"
+        statusItem.title = controls.paused ? "Paused · hover at the notch to resume" : "\(mode) · \(hint)"
         writeRuntimeStatus()
-    }
-    private func userInterrupted() {
-        guard !library.testing else { return }
-        holdGeneration += 1
-        guard microphone != nil || starting else { shortcut.clearGesture(); return }
-        insertion?.cancel()
-        desiredRecording = false
-        stop()
-        statusItem.title = "Streaming stopped · keyboard or focus changed"
     }
     @objc func toggle() {
         if library.testing { stopTest(); return }
+        useAlternate = false
         desiredRecording.toggle()
         if desiredRecording { begin() } else { stop() }
     }
@@ -805,7 +1114,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         starting = false
         do {
+            dismissRecovery()
+            cancelled = false
+            previousTranscript = lastTranscript
             insertionFailure = nil
+            buffering = false
             let insertion = test ? nil : try StreamingInsertion()
             let microphone = Microphone()
             let format = microphone.format
@@ -815,20 +1128,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 statusItem.title = "Starting microphone…"
                 writeRuntimeStatus()
             }
+            deferredInsertion?.cancel()
+            deferredInsertion = nil
             self.insertion = insertion
+            insertion?.onDeferred = { [weak self, weak insertion] in
+                self?.deferredInsertion = insertion
+                self?.insertionFailure = "Transcript copied · waiting for the original T3 draft"
+            }
+            insertion?.onDeferredEnd = { [weak self, weak insertion] delivered in
+                guard let self, self.deferredInsertion === insertion else { return }
+                self.deferredInsertion = nil
+                if !delivered && !self.starting {
+                    self.recoveryTarget = insertion
+                    self.controls.recover("T3 could not receive the final text. Return to the original draft and retry.")
+                }
+                self.statusItem.title = delivered ? "Ready · T3 draft updated" : "T3 draft unchanged · transcript copied"
+                self.writeRuntimeStatus()
+            }
+            insertion?.onBuffering = { [weak self] waiting in
+                guard let self, self.microphone != nil else { return }
+                self.buffering = waiting
+                self.listeningStatus()
+            }
             insertion?.onInterruption = { [weak self] reason in
                 guard let self else { return }
-                self.desiredRecording = false
                 self.insertionFailure = reason
-                self.stop()
-                self.statusItem.title = reason
-                self.writeRuntimeStatus()
+                if self.microphone != nil {
+                    self.controls.warn()
+                    self.listeningStatus()
+                }
             }
             let id = UUID()
             recordingID = id
-            let selectedLanguage = library.language
+            guard let engine = useAlternate ? alternateEngine : recognizer else {
+                starting = false
+                throw DictationError.message("The shortcut model is unavailable.")
+            }
+            let selectedLanguage = useAlternate ? library.alternateLanguage : library.language
+            let destination = target.flatMap { NSRunningApplication(processIdentifier: $0) }
+            destinationName = destination?.localizedName ?? "Dictation"
+            sessionLanguage = selectedLanguage
+            library.activeTestLanguage = selectedLanguage.isEmpty ? "Automatic" : selectedLanguage.uppercased()
+            library.activeTestModel = useAlternate ? (library.models + library.imported).first(where: { $0.name == library.alternate }).map(library.title) ?? library.alternate : library.selectedTitle
+            let dictionary = DictionaryMatcher(library.tools.rules)
+            matcher = dictionary
             worker.async {
-                let result = Result { try RecognitionStream(recognizer: self.recognizer!, language: selectedLanguage, format: format) }
+                let result = Result { try RecognitionStream(recognizer: engine, language: selectedLanguage, format: format) }
                 DispatchQueue.main.async {
                     self.starting = false
                     guard self.desiredRecording, self.recordingID == id else {
@@ -845,14 +1190,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             try microphone.start { buffer in
                                 self.worker.async {
                                     do {
-                                        let text = try stream.push(buffer) { level in
+                                        let raw = try stream.push(buffer) { level in
                                             DispatchQueue.main.async {
                                                 guard self.recordingID == id, self.microphone != nil else { return }
                                                 self.indicator.append(level)
                                             }
                                         }
+                                        let text = dictionary.apply(raw)
                                         DispatchQueue.main.async {
-                                            guard self.recordingID == id else { return }
+                                            guard self.recordingID == id, !self.cancelled else { return }
+                                            self.transcriptOverlay.update(text, away: self.buffering || self.insertionFailure != nil ||
+                                                NSWorkspace.shared.frontmostApplication?.processIdentifier != target)
                                             if test {
                                                 self.library.applyTestText(text)
                                                 return
@@ -863,6 +1211,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                     } catch { DispatchQueue.main.async { self.failRecording(error, id: id) } }
                                 }
                             }
+                            if !test { self.lastTranscript = "" }
+                            self.controls.start(app: destination, language: selectedLanguage)
+                            self.transcriptOverlay.start()
                             self.indicator.start(statusButton: self.item.button, locked: self.shortcut.locked)
                             self.toggleItem.title = "Stop streaming"
                             self.listeningStatus()
@@ -884,6 +1235,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let microphone, let stream else { return }
         self.microphone = nil
         self.stream = nil
+        controls.hide()
+        transcriptOverlay.hide()
         indicator.hide()
         microphone.stop()
         limitTimer?.invalidate()
@@ -893,10 +1246,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem.title = "Finishing current phrase…"
         writeRuntimeStatus()
         let id = recordingID
+        let dictionary = matcher
         worker.async {
-            let result = Result { try stream.finish() }
+            let result = Result { dictionary.apply(try stream.finish()) }
             DispatchQueue.main.async {
                 guard self.recordingID == id else { return }
+                if self.cancelled {
+                    self.lastTranscript = self.previousTranscript
+                    if self.library.testing { self.library.applyTestText(""); self.finishCancellation(true) }
+                    else { self.insertion?.restore { self.finishCancellation($0) } }
+                    return
+                }
                 switch result {
                 case .success(let text):
                     if self.library.testing {
@@ -911,9 +1271,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
     }
+    private func finishCancellation(_ restored: Bool) {
+        finishing = false
+        library.testing = false
+        insertion = nil
+        item.button?.title = "ASR"
+        toggleItem.title = "Start streaming (hold Fn)"
+        statusItem.title = restored ? "Recording cancelled" : "Cancelled · review the partial text in your draft"
+        writeRuntimeStatus()
+    }
     private func finished() {
         let test = library.testing
-        if test { library.testing = false } else { copyTranscript() }
+        if test { library.testing = false }
+        else if !lastTranscript.isEmpty {
+            copyTranscript()
+            library.tools.save(lastTranscript, language: sessionLanguage, app: destinationName)
+            if insertionFailure != nil && deferredInsertion == nil {
+                recoveryTarget = insertion
+                controls.recover("Live insertion stopped. The transcript is on your clipboard.")
+            }
+        }
         finishing = false
         insertion = nil
         item.button?.title = "ASR"
@@ -1081,6 +1458,49 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--validate-m
         print("PASS: independent custom titles, persistence, search, reset")
         print("PASS: compressed and raw imports, duplicate, invalid file, reload after source removal", loaded.languages)
     } catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }
+} else if CommandLine.arguments.contains("--test-tools") {
+    _ = NSApplication.shared
+    let suite = "TinyASR-tools-" + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+    defer {
+        defaults.removePersistentDomain(forName: suite)
+        try? FileManager.default.removeItem(at: directory)
+    }
+    let store = DictationTools(defaults: defaults, directory: directory)
+    let file = directory.appendingPathComponent("history.json")
+    store.save("private", language: "", app: "Test")
+    precondition(!FileManager.default.fileExists(atPath: file.path))
+    store.retention = 1
+    store.save("old", language: "en", app: "Editor", now: Date().addingTimeInterval(-90000))
+    store.save("سلام", language: "fa", app: "Editor")
+    precondition(store.history.map(\.text) == ["سلام"])
+    let mode = try! FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as! NSNumber
+    precondition(mode.intValue == 0o600)
+    store.rules = [("tiny", "small"), ("tiny asr", "TinyASR"), ("می خواهم", "می‌خواهم"), ("small", "little")].map {
+        DictionaryRule(id: UUID(), heard: $0.0, replacement: $0.1)
+    }
+    let reopened = DictationTools(defaults: defaults, directory: directory)
+    precondition(reopened.history.map(\.text) == ["سلام"])
+    let matcher = DictionaryMatcher(reopened.rules)
+    precondition(matcher.apply("Tiny ASR, tiny tinyish می خواهم") == "TinyASR, small tinyish می‌خواهم")
+    reopened.remove(reopened.history[0].id)
+    precondition(!FileManager.default.fileExists(atPath: file.path))
+    reopened.save("test", language: "en", app: "Editor")
+    reopened.retention = 0
+    precondition(reopened.history.isEmpty && !FileManager.default.fileExists(atPath: file.path))
+    print("PASS: history opt-in, expiry, private file, persistence, deletion, English and Persian dictionary")
+    let controls = RecordingControls()
+    let focus = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    controls.start(app: NSWorkspace.shared.frontmostApplication, language: "fa")
+    controls.warn()
+    RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+    precondition(controls.visible && controls.warning)
+    controls.recover("Test recovery")
+    precondition(controls.visible && controls.recovering)
+    controls.hide()
+    precondition(!controls.visible && NSWorkspace.shared.frontmostApplication?.processIdentifier == focus)
+    print("PASS: recording controls and recovery panel preserve focus")
 } else if CommandLine.arguments.contains("--test-fn") {
     var g = FnGesture()
     for shiftFirst in [true, false] {
@@ -1095,7 +1515,10 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--validate-m
     precondition(g.fn(true, shift: true) == .start)
     precondition(g.finish() == .finish)
     precondition(g.fn(false) == nil && !g.locked)
-    let shortcut = FnShortcut()
+    let mouseSuite = "TinyASR-mouse-" + UUID().uuidString
+    let mousePrefs = UserDefaults(suiteName: mouseSuite)!
+    defer { mousePrefs.removePersistentDomain(forName: mouseSuite) }
+    let shortcut = FnShortcut(preferences: mousePrefs)
     var actions: [FnGesture.Action] = []
     shortcut.onAction = { actions.append($0) }
     func simulate(_ type: CGEventType, _ key: CGKeyCode, _ flags: CGEventFlags = [], synthetic: Bool = false, repeatKey: Bool = false) -> Bool {
@@ -1105,6 +1528,64 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--validate-m
         if repeatKey { event.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
         return shortcut.handle(type, event) == nil
     }
+    func mouse(_ type: CGEventType, _ number: Int64 = 4, _ flags: CGEventFlags = []) -> Bool {
+        let event = CGEvent(source: nil)!
+        event.type = type
+        event.flags = flags
+        event.setIntegerValueField(.mouseEventButtonNumber, value: number)
+        return shortcut.handle(type, event) == nil
+    }
+    precondition(!mouse(.otherMouseDown) && !mouse(.otherMouseUp))
+    mousePrefs.set(true, forKey: "mouseForwardAsFn")
+    precondition(!mouse(.otherMouseDown, 3) && !mouse(.otherMouseUp, 3) && !mouse(.otherMouseDown, 2))
+    precondition(mouse(.otherMouseDown, 4, .maskControl) && shortcut.alternate)
+    precondition(mouse(.otherMouseDragged) && !mouse(.otherMouseUp, 3))
+    precondition(simulate(.flagsChanged, 63, .maskSecondaryFn))
+    precondition(mouse(.otherMouseUp) && actions == [.start])
+    precondition(simulate(.flagsChanged, 63) && actions == [.start, .finish])
+    actions.removeAll()
+    precondition(mouse(.otherMouseDown) && !shortcut.alternate)
+    precondition(!simulate(.flagsChanged, 56, .maskShift))
+    precondition(mouse(.otherMouseUp) && shortcut.locked)
+    precondition(mouse(.otherMouseDown) && mouse(.otherMouseUp))
+    precondition(actions == [.start, .lockChanged, .finish])
+    actions.removeAll()
+    mousePrefs.set(5, forKey: "dictationMouseButton")
+    precondition(!mouse(.otherMouseDown))
+    precondition(mouse(.otherMouseDown, 5, [.maskShift, .maskControl]) && shortcut.alternate && shortcut.locked)
+    mousePrefs.set(false, forKey: "mouseForwardAsFn")
+    precondition(mouse(.otherMouseUp, 5))
+    precondition(simulate(.flagsChanged, 63, .maskSecondaryFn) && simulate(.flagsChanged, 63))
+    precondition(actions == [.start, .finish])
+    actions.removeAll()
+    print("PASS: Forward hold, lock, Control, overlapping Fn, remapping and pass-through")
+    precondition(simulate(.flagsChanged, 63, [.maskControl, .maskSecondaryFn]))
+    precondition(shortcut.alternate)
+    precondition(simulate(.flagsChanged, 63))
+    for control: CGKeyCode in [59, 62] {
+        precondition(simulate(.flagsChanged, 63, .maskSecondaryFn))
+        precondition(!shortcut.alternate)
+        precondition(!simulate(.flagsChanged, control, [.maskControl, .maskSecondaryFn]))
+        precondition(shortcut.alternate)
+        precondition(simulate(.flagsChanged, 63))
+    }
+    precondition(simulate(.flagsChanged, 63, [.maskAlternate, .maskSecondaryFn]))
+    precondition(!shortcut.alternate)
+    precondition(simulate(.flagsChanged, 63))
+    actions.removeAll()
+    print("PASS: Control + Fn selects the alternate model for one gesture")
+    for shift: CGKeyCode in [56, 60] {
+        precondition(simulate(.flagsChanged, 63, [.maskShift, .maskSecondaryFn]))
+        precondition(simulate(.flagsChanged, 63, .maskShift))
+        precondition(!simulate(.flagsChanged, shift))
+        precondition(!simulate(.flagsChanged, shift, .maskShift, synthetic: true))
+        precondition(shortcut.locked && actions == [.start])
+        precondition(!simulate(.flagsChanged, shift, .maskShift))
+        precondition(!simulate(.flagsChanged, shift))
+        precondition(!shortcut.locked && actions == [.start, .finish])
+        actions.removeAll()
+    }
+    print("PASS: either Shift finishes hands-free recording after Fn release")
     for count in [2, 3] {
         precondition(simulate(.flagsChanged, 63, .maskSecondaryFn))
         for tap in 1...count {
@@ -1122,6 +1603,20 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--validate-m
         precondition(actions == [.start] + Array(repeating: .lockChanged, count: count) + [.finish])
         actions.removeAll()
     }
+    precondition(simulate(.flagsChanged, 63, [.maskShift, .maskSecondaryFn]))
+    precondition(simulate(.flagsChanged, 63))
+    precondition(!simulate(.flagsChanged, 55, .maskCommand))
+    precondition(!simulate(.keyDown, 48, .maskCommand))
+    precondition(!simulate(.flagsChanged, 56, [.maskCommand, .maskShift]))
+    precondition(!simulate(.keyDown, 48, [.maskCommand, .maskShift]))
+    precondition(!simulate(.keyDown, 50, .maskCommand))
+    precondition(!simulate(.keyDown, 124, .maskControl))
+    precondition(!simulate(.leftMouseDown, 0))
+    precondition(shortcut.locked && actions == [.start])
+    precondition(simulate(.flagsChanged, 63, .maskSecondaryFn))
+    precondition(simulate(.flagsChanged, 63))
+    precondition(actions == [.start, .finish])
+    print("PASS: app, window and Space navigation preserve hands-free recording")
     for key: CGKeyCode in [36, 49, 0] {
         actions.removeAll()
         precondition(simulate(.flagsChanged, 63, .maskSecondaryFn))

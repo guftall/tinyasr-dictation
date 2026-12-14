@@ -8,6 +8,13 @@ Download the **macOS-arm64.zip** from [the latest release](https://github.com/gu
 
 Open **Permissions** and allow Microphone and Accessibility for Fn dictation. To try it with microphone access alone, open **Test → Start test**.
 
+## Persian dictation (فارسی)
+
+1. [Download `en-fa.tzf`](https://huggingface.co/lombalo/persian-lombalo/resolve/main/en-fa.tzf?download=true) from [Persian Lombalo on Hugging Face](https://huggingface.co/lombalo/persian-lombalo). This is the only file you need.
+2. In TinyASR Dictation, choose **Models → Import…** and open `en-fa.tzf`.
+3. Click **Select** on the card marked **Imported**. You can use the pencil to rename it **Persian Lombalo** to distinguish it from the catalog model.
+4. Choose **Dictation → Language → Persian**, then open **Test** and hold **Fn** to try it.
+
 ## Build with a coding agent
 
 Give your agent this prompt on your Mac.
@@ -32,6 +39,7 @@ app="$APP_DIR/TinyASR Dictation.app"
 bin="$app/Contents/MacOS/TinyASRDictation"
 codesign --verify --strict "$app"
 "$bin" --test-fn
+"$bin" --test-tools
 "$bin" --test-composer
 "$bin" --test-model-import models/en-ru-uk.tzf.gz
 ```
@@ -43,11 +51,22 @@ After the checks pass, quit any running copy and open `.build/output/TinyASR Dic
 ## Dictate
 
 - **Hold Fn** to speak. Release to finish. TinyASR suppresses the usual Globe action.
-- **Fn + Shift** in either order starts hands-free recording. While holding Fn, tap Shift to toggle the notch lock. Press Fn again to finish hands-free recording.
-- **Other keys** stop recording and reach the focused app immediately. **Return can send the live draft** before final corrections finish.
+- **Dictation → Use mouse Forward as Fn** lets the selected side button act like Fn, including Shift and Control. It takes over that button globally until disabled. Choose a different button number if your mouse uses a different mapping.
+- **Fn + Shift** in either order starts hands-free recording. While holding Fn, tap Shift to toggle the notch lock. After releasing Fn, tap Fn or either Shift key to finish hands-free recording.
+- **Switch apps** with ⌘Tab or the Dock while recording. In T3 Code (Beta), TinyASR continues writing to the original composer in the background while it can verify the window, field and selection. If T3 is temporarily unavailable when recording ends, TinyASR retries for up to two minutes while the draft remains unchanged. Starting another recording cancels the retry. Other apps catch up when you return to the original field. The full transcript is copied to the clipboard when you finish.
+- **Dictation → Show transcript** previews your latest words below the notch. Choose Always, Only when away from the composer (default), or Off. This setting is independent of the waveform.
+- **Typing** stops recording. Keys reach the focused app immediately. **Return can send the live draft** before final corrections finish.
 - **Models** lists installed models first. Import trusted `.tzf` or `.tzf.gz` files, then click **Select**. TinyASR keeps its own copy. Only imported models can be renamed.
 - **Dictation** remembers a language per model, initially Automatic. Adjust quality, hold delay, recording limit and waveform here.
 - Closing the window keeps dictation running. Use **ASR → Open TinyASR** to reopen it or **⌘Q** to quit.
+
+## Dictation tools
+
+- **Control + Fn** uses a second model without changing your normal Fn selection. Hold Control first. Choose an installed model and language in **Dictation → Second language**. The default is English/Persian in Persian mode when installed. Choose Off to free the extra model memory.
+- **Hover at the top center** during recording for the destination, language, timer, pause, finish and cancel controls. The time limit includes pauses. Cancel skips history and attempts to restore the original draft. Check for partial text in apps that cannot verify edits.
+- **Recovery** offers Copy, Retry insertion and Dismiss after a failed edit. Return to the original unchanged field before retrying. Use Copy for editors that cannot verify their text and cursor.
+- **Dictionary** replaces whole words and phrases in live and final transcripts, including Test. Rules are local spelling substitutions applied after recognition.
+- **History** is off by default. Choose 24 hours, 7 days or 30 days to save completed external dictations. Search, copy or delete entries here. Test drafts and cancelled recordings are excluded.
 
 ## Privacy
 

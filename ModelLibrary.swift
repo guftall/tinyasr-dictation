@@ -38,6 +38,21 @@ final class ModelLibrary: ObservableObject {
         if FileManager.default.fileExists(atPath: local.path) { return local }
         return Bundle.main.resourceURL!.appendingPathComponent("models/en-ru-uk.tzf")
     }
+    lazy var tools = DictationTools()
+    @Published var alternate = UserDefaults.standard.string(forKey: "alternateModel") ?? "en-fa.tzf.gz" {
+        didSet {
+            UserDefaults.standard.set(alternate, forKey: "alternateModel")
+            onAlternate?()
+        }
+    }
+    @Published var alternateLanguages: [String] = []
+    @Published var alternateStatus = ""
+    @Published var alternateLanguage = UserDefaults.standard.string(forKey: "alternateLanguage") ?? "fa" {
+        didSet { UserDefaults.standard.set(alternateLanguage, forKey: "alternateLanguage") }
+    }
+    var onAlternate: (() -> Void)?
+    @Published var activeTestModel = ""
+    @Published var activeTestLanguage = ""
     @Published var testing = false
     @Published var testTranscript = ""
     weak var composer: NSTextView?
@@ -435,7 +450,10 @@ struct LibraryWindow: View {
     @State private var renaming: RemoteModel?
     @State private var newTitle = ""
     @AppStorage("beamWidth") private var beam = 4
+    @AppStorage(TranscriptMode.key) private var transcriptMode = TranscriptMode.away
     @AppStorage(RecordingIndicator.preferenceKey) private var showRecordingWaveform = true
+    @AppStorage("mouseForwardAsFn") private var mouseForwardAsFn = false
+    @AppStorage("dictationMouseButton") private var mouseButton = 4
     @AppStorage("holdDelay") private var holdDelay = 0.15
     @AppStorage("recordingLimit") private var recordingLimit = 600.0
     var body: some View {
@@ -450,6 +468,8 @@ struct LibraryWindow: View {
                     navigation("Models", icon: "square.stack.3d.up")
                     navigation("Test", icon: "mic")
                     navigation("Dictation", icon: "waveform.badge.mic")
+                    navigation("Dictionary", icon: "book")
+                    navigation("History", icon: "clock")
                     navigation("Permissions", icon: "lock.shield")
                 }
                 Spacer()
@@ -513,6 +533,8 @@ struct LibraryWindow: View {
                 if section == "Models" { models }
                 else if section == "Test" { testPage }
                 else if section == "Dictation" { dictation }
+                else if section == "History" { HistoryPage(tools: library.tools) }
+                else if section == "Dictionary" { DictionaryPage(tools: library.tools) }
                 else { permissions }
                 Divider()
                 HStack(spacing: 8) {
@@ -545,6 +567,8 @@ struct LibraryWindow: View {
     }
     private var subtitle: String {
         switch section {
+        case "History": return "Find and copy recent dictations stored on this Mac."
+        case "Dictionary": return "Set preferred spellings for names, phrases and technical terms."
         case "Models": return "Choose the languages you speak. Download once, dictate offline."
         case "Test": return "Hold Fn or press Fn + Shift for hands-free dictation. Press any key to finish."
         case "Dictation": return "Fine-tune recognition and the hold-to-talk shortcut."
@@ -620,9 +644,9 @@ struct LibraryWindow: View {
     private var testPage: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Label(library.selectedTitle, systemImage: "waveform").lineLimit(1).truncationMode(.middle)
+                Label(library.testing ? library.activeTestModel : library.selectedTitle, systemImage: "waveform").lineLimit(1).truncationMode(.middle)
                 Spacer()
-                Text(library.language.isEmpty ? "Automatic" : library.language.uppercased())
+                Text(library.testing ? library.activeTestLanguage : (library.language.isEmpty ? "Automatic" : library.language.uppercased()))
                 Text(beam == 1 ? "Greedy" : "Beam \(beam)")
             }.font(.callout).foregroundStyle(.secondary)
             TestComposer(library: library)
@@ -663,6 +687,28 @@ struct LibraryWindow: View {
                 }
                 Text("Changes apply to your next recording.").font(.caption).foregroundStyle(.secondary)
             }
+            Section("Second language") {
+                Picker("Control + Fn", selection: $library.alternate) {
+                    Text("Off").tag("")
+                    let installed = library.visibleModels(search: "").filter(library.installed)
+                    if !library.alternate.isEmpty && !installed.contains(where: { $0.name == library.alternate }) {
+                        Text("Not installed · " + library.alternate).tag(library.alternate)
+                    }
+                    ForEach(installed) { model in
+                        Text(library.title(for: model) + (model.isImported ? " (Imported)" : "")).tag(model.name)
+                    }
+                }
+                if !library.alternateLanguages.isEmpty {
+                    Picker("Shortcut language", selection: $library.alternateLanguage) {
+                        Text("Automatic").tag("")
+                        ForEach(library.alternateLanguages, id: \.self) { code in
+                            Text(Locale.current.localizedString(forLanguageCode: code) ?? code).tag(code)
+                        }
+                    }
+                }
+                Text(library.alternateStatus).font(.caption).foregroundStyle(.secondary)
+                Text("Hold Control first, then press Fn. Add Shift for hands-free recording. Fn alone keeps your normal model.").font(.caption).foregroundStyle(.secondary)
+            }
             Section("Hold to talk") {
                 LabeledContent("Push to talk", value: "Hold Fn, release to finish")
                 LabeledContent("Hands-free", value: "Fn + Shift, press any key to finish")
@@ -672,14 +718,34 @@ struct LibraryWindow: View {
                     Text("2 minutes").tag(120.0); Text("5 minutes").tag(300.0); Text("10 minutes").tag(600.0); Text("30 minutes").tag(1800.0)
                 }
             }
+            Section("Mouse shortcut") {
+                Toggle("Use mouse Forward as Fn", isOn: $mouseForwardAsFn).toggleStyle(.switch)
+                if mouseForwardAsFn {
+                    Picker("Side button", selection: $mouseButton) {
+                        Text("Forward · button 4").tag(4)
+                        ForEach([3, 5, 6, 7, 8], id: \.self) { number in Text("Button \(number)").tag(number) }
+                    }
+                    Text("Hold to talk. Add Shift to lock or Control for the second language. The selected button replaces browser navigation while enabled.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Section("Recording indicator") {
                 Toggle("Show waveform beside the notch", isOn: $showRecordingWaveform)
                     .toggleStyle(.switch)
-                Text("Turn this off to show a dot beside ASR in the menu bar instead.")
+                Text("Hover at the top center of the screen to pause, finish or cancel. Turning off the waveform shows a dot beside ASR.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Live transcript below the notch") {
+                Picker("Show transcript", selection: $transcriptMode) {
+                    Text("Always").tag(TranscriptMode.always)
+                    Text("Only when away from the composer").tag(TranscriptMode.away)
+                    Text("Off").tag(TranscriptMode.off)
+                }
+                Text("The preview shows your latest words without taking focus. It works independently of the waveform.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Text insertion") {
-                Text("Words stream into the focused composer. Typing, clicking, or changing focus stops dictation. The final transcript is also copied to your clipboard.")
+                Text("T3 Code (Beta) supports background typing. Other apps catch up when you return to the original composer. Typing stops dictation. The final transcript is copied to your clipboard.")
                     .foregroundStyle(.secondary)
             }
         }.formStyle(.grouped).disabled(library.engineBusy && library.runtimeStatus != "Loading recognition engine…")

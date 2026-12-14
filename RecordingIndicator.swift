@@ -164,3 +164,127 @@ final class RecordingIndicator: NSView {
         }
     }
 }
+
+enum TranscriptMode: String {
+    case always, away, off
+    static let key = "liveTranscriptMode"
+
+    func shows(away: Bool) -> Bool {
+        self == .always || (self == .away && away)
+    }
+}
+
+final class TranscriptOverlay {
+    private var panel: NSPanel?
+    private var previous = ""
+    private let label = NSTextField(labelWithString: "")
+    private let viewport = NSView()
+    private let fade = CAGradientLayer()
+    private var lastOffset: CGFloat = 0
+    private var mode = TranscriptMode.off
+
+    func start() {
+        hide()
+        mode = TranscriptMode(rawValue: UserDefaults.standard.string(forKey: TranscriptMode.key) ?? "") ?? .away
+    }
+
+    func update(_ text: String, away: @autoclosure () -> Bool) {
+        guard mode != .off else { return }
+        guard mode.shows(away: mode == .away && away()), !text.isEmpty else {
+            if panel != nil { dismiss() }
+            return
+        }
+        guard text != previous,
+              let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main else { return }
+        let width = min(460, screen.frame.width - 40)
+        let inset: CGFloat = 18
+        let textWidth = width - 2 * inset
+        let line = text.suffix(512).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        guard !line.isEmpty else { dismiss(); return }
+        let height: CGFloat = 42
+        let top = screen.frame.maxY - max(28, screen.safeAreaInsets.top) - 8
+        let rect = NSRect(x: floor(screen.frame.midX - width / 2), y: top - height, width: width, height: height)
+        let overlay = panel ?? NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+                                       backing: .buffered, defer: false)
+        if panel == nil {
+            overlay.animationBehavior = .none
+            overlay.isOpaque = false
+            overlay.backgroundColor = .clear
+            overlay.hidesOnDeactivate = false
+            overlay.ignoresMouseEvents = true
+            overlay.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+            overlay.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
+            let card = NSVisualEffectView(frame: NSRect(origin: .zero, size: rect.size))
+            card.material = .hudWindow
+            card.blendingMode = .behindWindow
+            card.state = .active
+            card.appearance = NSAppearance(named: .darkAqua)
+            card.wantsLayer = true
+            card.layer?.cornerRadius = height / 2
+            card.layer?.masksToBounds = true
+            card.layer?.borderWidth = 0.8
+            card.layer?.borderColor = NSColor.white.withAlphaComponent(0.23).cgColor
+            viewport.wantsLayer = true
+            viewport.layer?.masksToBounds = true
+            viewport.layer?.mask = fade
+            label.wantsLayer = true
+            label.font = .systemFont(ofSize: 15, weight: .medium)
+            label.textColor = .white
+            label.maximumNumberOfLines = 1
+            label.lineBreakMode = .byClipping
+            label.cell?.usesSingleLineMode = true
+            viewport.addSubview(label)
+            card.addSubview(viewport)
+            overlay.contentView = card
+            panel = overlay
+        }
+        overlay.setFrame(rect, display: true)
+        viewport.frame = NSRect(x: inset, y: 0, width: textWidth, height: height)
+        let oldWidth = label.frame.width
+        let moving = label.layer?.presentation()?.value(forKeyPath: "transform.translation.x") as? CGFloat ?? 0
+        label.stringValue = line
+        let size = label.fittingSize
+        let overflow = max(0, ceil(size.width) - textWidth)
+        // Keep the newest end visible for both English and Persian.
+        let rtl = line.first(where: { $0.isLetter }).map { ("\u{0590}"..."\u{08FF}").contains($0) } ?? false
+        let offset = rtl ? 0 : -overflow
+        let x = overflow > 0 ? offset : floor((textWidth - size.width) / 2)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fade.frame = viewport.bounds
+        fade.startPoint = CGPoint(x: rtl ? 1 : 0, y: 0.5)
+        fade.endPoint = CGPoint(x: rtl ? 0 : 1, y: 0.5)
+        fade.colors = [overflow > 0 ? NSColor.clear.cgColor : NSColor.black.cgColor, NSColor.black.cgColor]
+        fade.locations = [0, 0.12]
+        label.frame = NSRect(x: x, y: floor((height - size.height) / 2), width: ceil(size.width), height: ceil(size.height))
+        label.layer?.removeAnimation(forKey: "scroll")
+        if !previous.isEmpty, overflow > 0, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let shift = rtl ? oldWidth - ceil(size.width) : lastOffset - x
+            let slide = CABasicAnimation(keyPath: "transform.translation.x")
+            slide.fromValue = max(-120, min(120, shift + moving))
+            slide.toValue = 0
+            slide.duration = 0.18
+            slide.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            label.layer?.add(slide, forKey: "scroll")
+        }
+        CATransaction.commit()
+        lastOffset = x
+        if !overlay.isVisible { overlay.orderFrontRegardless() }
+        previous = text
+    }
+
+    private func dismiss() {
+        panel?.orderOut(nil)
+        label.layer?.removeAnimation(forKey: "scroll")
+        label.removeFromSuperview()
+        viewport.removeFromSuperview()
+        label.stringValue = ""
+        previous = ""
+        panel = nil
+    }
+
+    func hide() {
+        mode = .off
+        dismiss()
+    }
+}

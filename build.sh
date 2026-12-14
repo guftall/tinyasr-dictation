@@ -10,7 +10,7 @@ engine="${TINYASR_ENGINE:-$PWD/.build/tinyasr}"
 app="${APP_DIR:-$HOME/Applications}/TinyASR Dictation.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/models"
 cargo build --release --features c-api --manifest-path "$engine/Cargo.toml"
-swiftc -swift-version 5 -O main.swift ModelLibrary.swift RecordingIndicator.swift -import-objc-header "$engine/include/tinyasr.h" \
+swiftc -swift-version 5 -O main.swift ModelLibrary.swift RecordingIndicator.swift DictationTools.swift -import-objc-header "$engine/include/tinyasr.h" \
   "$engine/target/release/libtinyasr.a" -framework AppKit -framework AVFoundation \
   -framework ApplicationServices -framework Carbon -o "$app/Contents/MacOS/TinyASRDictation"
 icons=$(mktemp -d)
