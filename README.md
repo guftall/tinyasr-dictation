@@ -24,6 +24,12 @@ If you want to compare accuracy, try [Persian Lombalo on Hugging Face](https://h
 2. Click **Select** on the **Imported** card. Use the pencil to rename it **Persian Lombalo** so it’s easy to tell the two models apart.
 3. Choose **Dictation → Language → Persian** for the imported model. Try the same phrase with both models in **Test**.
 
+## Local transcription API
+
+The local API is available only in builds that include the **Developer API** page and its server implementation. The public `main` branch and current published releases do not include that implementation, so a clean public checkout cannot build or run this server. If the page is available, enable the server, click **Copy key**, and use the displayed base URL (normally `http://127.0.0.1:17890/v1`) with that local key. Use **Example request** to generate a command for an installed model and language. This changes only the example. Your client chooses the model and language each time.
+
+The [local transcription API guide](API.md) covers model discovery, files, streamed output, and live WebSocket transcription. Audio stays on the Mac. No OpenAI account or cloud key is needed.
+
 ## Build with a coding agent
 
 Give your agent this prompt on your Mac.
