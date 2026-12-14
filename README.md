@@ -10,10 +10,19 @@ Open **Permissions** and allow Microphone and Accessibility for Fn dictation. To
 
 ## Persian dictation (فارسی)
 
-1. [Download `en-fa.tzf`](https://huggingface.co/lombalo/persian-lombalo/resolve/main/en-fa.tzf?download=true) from [Persian Lombalo on Hugging Face](https://huggingface.co/lombalo/persian-lombalo). This is the only file you need.
-2. In TinyASR Dictation, choose **Models → Import…** and open `en-fa.tzf`.
-3. Click **Select** on the card marked **Imported**. You can use the pencil to rename it **Persian Lombalo** to distinguish it from the catalog model.
-4. Choose **Dictation → Language → Persian**, then open **Test** and hold **Fn** to try it.
+TinyASR Dictation offers an **English · Persian** model directly in the app. You can set up Persian without downloading files from Hugging Face.
+
+1. Open **Models**, search for **Persian**, and click **Download & select** on **English · Persian**. If it’s already installed, click **Select**.
+2. Choose **Dictation → Language → Persian**.
+3. Open **Test** and hold **Fn** to try it.
+
+### Optional alternative — Persian Lombalo
+
+If you want to compare accuracy, try [Persian Lombalo on Hugging Face](https://huggingface.co/lombalo/persian-lombalo). It may work better for your voice or vocabulary. You can keep both models installed.
+
+1. [Download `en-fa.tzf`](https://huggingface.co/lombalo/persian-lombalo/resolve/main/en-fa.tzf?download=true), then open **Models → Import…** and choose the file.
+2. Click **Select** on the **Imported** card. Use the pencil to rename it **Persian Lombalo** so it’s easy to tell the two models apart.
+3. Choose **Dictation → Language → Persian** for the imported model. Try the same phrase with both models in **Test**.
 
 ## Build with a coding agent
 
