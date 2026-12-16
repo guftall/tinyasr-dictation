@@ -750,6 +750,7 @@ final class FnShortcut {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    @MainActor private lazy var chat = ChatWindowController()
     private let library = ModelLibrary()
     private var window: NSWindow?
     private var item: NSStatusItem!
@@ -820,6 +821,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let settings = NSMenuItem(title: "Open TinyASR…", action: #selector(openWindow), keyEquivalent: ",")
         settings.target = self
         menu.addItem(settings)
+        let chatItem = NSMenuItem(title: "Open ChatGPT Chat…", action: #selector(openChat), keyEquivalent: "")
+        chatItem.target = self
+        menu.addItem(chatItem)
+        let draftItem = NSMenuItem(title: "Use last transcript in chat…", action: #selector(chatWithTranscript), keyEquivalent: "")
+        draftItem.target = self
+        menu.addItem(draftItem)
         menu.addItem(.separator())
         for (title, action) in [("Copy last transcript", #selector(copyTranscript)), ("Enable Fn and streaming…", #selector(requestAccessibility))] {
             let entry = NSMenuItem(title: title, action: action, keyEquivalent: "")
@@ -909,6 +916,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         NSApplication.shared.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+    @MainActor @objc private func openChat() { chat.open() }
+    @MainActor @objc private func chatWithTranscript() {
+        guard !lastTranscript.isEmpty else { return }
+        chat.open(draft: lastTranscript)
     }
     private func loadModel(_ name: String, completion: @escaping (Result<[String], Error>) -> Void) {
         guard microphone == nil, !starting, !finishing else {

@@ -34,3 +34,15 @@ With English/Persian installed and the GitHub catalog cached, run `"$HOME/Applic
 Pull requests, pushes to main and manual runs build the arm64 app and test streaming speech recognition from the extracted ZIP. Only pushing a version tag matching the bundle version (for example `v2.1.0`) publishes a release. The workflow uses the repository token with write access only in the release job.
 
 The corresponding-source tarball includes the app source, a snapshot of the pinned engine in `engine/`, its revision in `ENGINE_REVISION`, and the two original compressed model inputs. The standard build fetches the same engine revision from GitHub. GitHub’s automatically generated source archives contain only the app repository.
+
+
+## Chat event checks
+
+Run the offline mock event checks on macOS:
+
+```sh
+swiftc -swift-version 5 ChatProvider.swift tests/ChatEvents.swift -o /tmp/tinyasr-chat-event-tests
+/tmp/tinyasr-chat-event-tests
+```
+
+The checks do not sign in or make network requests. End-to-end OAuth and plan inference require a user-authorized ChatGPT account.

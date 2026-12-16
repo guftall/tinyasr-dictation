@@ -1,5 +1,14 @@
 # TinyASR Dictation
 
+
+## ChatGPT chat
+
+Open **ASR → Open ChatGPT Chat…**, then choose **Continue with ChatGPT** and authorize plan usage in the system browser. Eligible accounts can select an available model, send messages, stream replies, continue the conversation, stop a response, or start a new chat. Usage is subject to your ChatGPT plan limits. Sign out from the chat window to revoke the renewable session and remove local tokens.
+
+Dictation remains offline by default. **Use last transcript in chat…** copies the last transcript into the editable chat draft; review it and press **Send** to transmit it. Chat messages and conversation context are sent to OpenAI when you send a message. Audio is never sent. Chat history is held in memory and is cleared by New chat or app exit.
+
+This integration uses the official [open source sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) and [Responses API](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference). It requires an eligible ChatGPT account and an internet connection. No API key is required.
+
 Hold **Fn** to dictate into the focused text field on an Apple silicon Mac running macOS 15 or later. [TinyASR](https://github.com/dkaraush/tinyasr) transcribes speech locally and revises the text as you speak. The bundled model supports English, Russian and Ukrainian.
 
 ## Install
