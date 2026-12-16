@@ -33,11 +33,51 @@ If you want to compare accuracy, try [Persian Lombalo on Hugging Face](https://h
 2. Click **Select** on the **Imported** card. Use the pencil to rename it **Persian Lombalo** so it’s easy to tell the two models apart.
 3. Choose **Dictation → Language → Persian** for the imported model. Try the same phrase with both models in **Test**.
 
+## Connect to the local chat API
+
+1. Build this branch if your installed version lacks **Developer API**. Open **ASR → Open ChatGPT Chat…** and sign in with an eligible ChatGPT account.
+2. In **Developer API**, enable the server and **Allow local clients to send chat to ChatGPT**. Click **Copy key**. Speech and chat share one local bearer key. Anyone with that key can use your plan while chat is enabled. Requests send the supplied conversation to OpenAI.
+3. Run your client on the same Mac. The default base URL is `http://127.0.0.1:17890/v1`. Change the port if you configured another one. Keep the key in a backend secret or enter it at the prompt below. Never give clients your ChatGPT OAuth tokens.
+
+### Python example
+
+Save this as `chat.py` and run `python3 chat.py`. It uses the standard library, prompts privately for the local key unless `TINYASR_KEY` is set, and sends one test message.
+
+```python
+import getpass, json, os, urllib.request
+
+base = os.getenv("TINYASR_BASE_URL", "http://127.0.0.1:17890/v1").rstrip("/")
+key = os.getenv("TINYASR_KEY") or getpass.getpass("TinyASR key: ")
+client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def request(path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+    req = urllib.request.Request(base + path, data=data, headers=headers)
+    with client.open(req, timeout=120) as response:
+        return json.load(response)
+
+models = request("/chat/models")["data"]
+if not models:
+    raise SystemExit("No chat models available. Check ChatGPT sign-in and plan access.")
+reply = request("/chat/completions", {
+    "model": models[0]["id"],
+    "messages": [{"role": "user", "content": "Reply with hello."}],
+    "stream": False,
+})
+print(reply["choices"][0]["message"]["content"])
+```
+
+### Integration notes for agents
+
+- Send `Authorization: Bearer <local key>` on every request. Use `GET /v1/chat/models` to discover current model IDs. After restart, `GET /v1/models` lists speech models until the chat catalog loads.
+- Use the text subset of OpenAI Chat Completions at `POST /v1/chat/completions`. Send only `model`, `messages` and optional boolean `stream`. Each message has a `system`, `user` or `assistant` role and nonempty string content. Include prior turns yourself. Limit requests to 100 messages and 1 MiB. Tools, images and extra options such as `temperature` and `response_format` are rejected.
+- For streaming, set `stream` to true and append each SSE chunk’s `choices[0].delta.content` when present. Check for errors and require `[DONE]` before accepting the result. For JSON replies, check HTTP status and `finish_reason` before using the content.
+- Direct browser requests with an Origin header are rejected. To try the included local relay, run `cd api-tester && npm ci && npm start` with Node.js installed. Open [the tester](http://127.0.0.1:17892/), paste the key, choose **Load chat models**, select a model and send a message. Keep the relay and API on loopback.
+
 ## Local transcription API
 
-The local API is available only in builds that include the **Developer API** page and its server implementation. The public `main` branch and current published releases do not include that implementation, so a clean public checkout cannot build or run this server. If the page is available, enable the server, click **Copy key**, and use the displayed base URL (normally `http://127.0.0.1:17890/v1`) with that local key. Use **Example request** to generate a command for an installed model and language. This changes only the example. Your client chooses the model and language each time.
-
-The [local transcription API guide](API.md) covers model discovery, files, streamed output, and live WebSocket transcription. Audio stays on the Mac. No OpenAI account or cloud key is needed.
+See the [local API guide](API.md) for file transcription, streaming, live WebSocket transcription and chat. Speech recognition runs locally without a ChatGPT account. Leave chat disabled for speech-only access.
 
 ## Build with a coding agent
 

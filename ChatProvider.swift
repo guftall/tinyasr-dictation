@@ -204,6 +204,8 @@ private final class CallbackListener: @unchecked Sendable {
 }
 
 @MainActor final class ChatProvider: ObservableObject {
+    static let shared = ChatProvider()
+    private(set) static var cachedModels: [ChatModel] = []
     @Published private(set) var signedIn = false
     @Published private(set) var busy = false
     @Published private(set) var models: [ChatModel] = []
@@ -214,13 +216,21 @@ private final class CallbackListener: @unchecked Sendable {
     private var host = ""
     init() {
         do {
+            if let d = try Vault.get("credentials") {
+                let saved = try JSONDecoder().decode(Credential.self, from: d)
+                credential = saved; client = saved.client; subject = saved.subject; signedIn = true
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+    private func prepareRegistration() throws {
+        if host.isEmpty {
             if let d = try Vault.get("host"), let s = String(data: d, encoding: .utf8) { host = s }
             else { host = "urn:uuid:" + UUID().uuidString.lowercased(); try Vault.put("host", Data(host.utf8)) }
-            if let d = try Vault.get("registration"), let r = try JSONSerialization.jsonObject(with: d) as? [String:String] {
-                client = r["client"]; subject = r["subject"]
-            }
-            if let d = try Vault.get("credentials") { credential = try JSONDecoder().decode(Credential.self, from: d); signedIn = true }
-        } catch { self.error = error.localizedDescription }
+        }
+        if client == nil, let d = try Vault.get("registration"),
+           let r = try JSONSerialization.jsonObject(with: d) as? [String:String] {
+            client = r["client"]; subject = r["subject"]
+        }
     }
     private func save(_ c: Credential) throws {
         try Vault.put("credentials", JSONEncoder().encode(c))
@@ -230,6 +240,7 @@ private final class CallbackListener: @unchecked Sendable {
         guard !busy else { return }
         busy = true; defer { busy = false }
         do {
+            try prepareRegistration()
             let listener = try CallbackListener()
             let port = try await listener.start()
             let redirect = "http://127.0.0.1:\(port)/auth/callback"
@@ -295,6 +306,7 @@ private final class CallbackListener: @unchecked Sendable {
         let (data, response) = try await URLSession.shared.data(for: r)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw ChatError("Could not load available models.") }
         models = try JSONDecoder().decode(Catalog.self, from: data).models.filter { $0.visibility == "list" }
+        Self.cachedModels = models
         guard !models.isEmpty else { throw ChatError("No models available for this account.") }
     }
     func signOut() async {
@@ -309,11 +321,11 @@ private final class CallbackListener: @unchecked Sendable {
         }
         do {
             try Vault.remove("credentials")
-            credential = nil; signedIn = false; models = []
+            credential = nil; signedIn = false; models = []; Self.cachedModels = []
             if !revoked { error = "Signed out locally. Remote revocation was not confirmed. Disconnect the app in ChatGPT Settings." }
         } catch { self.error = error.localizedDescription }
     }
-    func stream(model: String, messages: [ChatMessage], delta: @escaping (String) -> Void) async throws {
+    func stream(model: String, messages: [ChatMessage], delta: @escaping (String) throws -> Void) async throws {
         let token = try await accessToken()
         var r = URLRequest(url: URL(string: resource + "/responses")!)
         r.httpMethod = "POST"
@@ -326,7 +338,7 @@ private final class CallbackListener: @unchecked Sendable {
         for try await line in bytes.lines {
             try Task.checkCancellation()
             switch try decodeChatEvent(line) {
-            case .delta(let s): delta(s)
+            case .delta(let s): try delta(s)
             case .completed: completed = true
             case .ignored: break
             }

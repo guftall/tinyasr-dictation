@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 @MainActor final class ChatSession: ObservableObject {
-    let provider = ChatProvider()
+    let provider = ChatProvider.shared
     @Published var messages: [ChatMessage] = []
     @Published var draft = ""
     @Published var model = ""

@@ -9,3 +9,7 @@ Upstream credits [ESPnet YODAS v3](https://huggingface.co/datasets/espnet/yodas3
 ## Silero VAD
 
 The voice activity detector comes from [Silero VAD](https://github.com/snakers4/silero-vad), distributed through TinyASR as silero_vad.onnx.gz. Copyright (c) 2020-present Silero Team. See LICENSE-SILERO for the complete [MIT notice](https://github.com/snakers4/silero-vad/blob/master/LICENSE).
+
+## Local API
+
+The server uses SwiftNIO, Swift Atomics, Swift Collections and Swift System. Exact versions and source URLs are in Server/Package.resolved. The application bundles the packages’ license files and SwiftNIO’s notice, including attribution for its dependencies, along with the llhttp and SHA-1 notices. OpenAI compatibility describes the request and response formats. The app does not bundle an OpenAI client or send audio to OpenAI.

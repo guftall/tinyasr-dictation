@@ -1,8 +1,8 @@
-# Local transcription API
+# Local transcription and chat API
 
 TinyASR Dictation can expose a local, OpenAI-compatible transcription API. The server binds to `127.0.0.1`, requires a key stored in the macOS Keychain, and does not send audio to a cloud service. The client supplies the audio. The API cannot control dictation, capture the microphone, insert text, read history, or access the clipboard.
 
-> Availability: The public `main` branch and current published releases do not include the local API implementation. A clean checkout of that source cannot build or run this server. Use a local binary built from a source snapshot that includes `LocalAPI.swift` and `Server/`. If the app has no **Developer API** page, changing the URL or key cannot enable the feature.
+> Build this branch if your installed version lacks Developer API. See the [chat quickstart](README.md#connect-to-the-local-chat-api) for a complete client example.
 
 ## Enable the server
 
@@ -222,7 +222,7 @@ with client.realtime.connect(extra_query={"intent": "transcription"}) as ws:
             break
 ```
 
-For live capture, read WebSocket events in a thread that is separate from the audio sender. The server can send a delta while the client is still sending audio. The following example uses `sounddevice` for 100 ms microphone chunks and uses the raw WebSocket client so the two directions are visible:
+For live capture, read WebSocket events in a thread that is separate from the audio sender. The server sends standard transcription deltas while audio is arriving when successive drafts agree on whole words. Short utterances may produce text only at commit. Append deltas for display, then replace the entire turn with the completed transcript, which can correct earlier words. The following example uses `sounddevice` for 100 ms microphone chunks and uses the raw WebSocket client so the two directions are visible:
 
 ```python
 import base64
@@ -451,3 +451,29 @@ python3 -m venv .build/api-env
 ```
 
 The test needs the macOS `Samantha` voice and the bundled English model. It verifies authentication, browser-Origin rejection, model discovery, request validation, JSON and text file responses, SSE, two committed Realtime turns, previews, the busy `429` response, and recovery after clearing a live turn. A clean public checkout cannot run this command because the verifier and server sources are absent there.
+
+## Optional ChatGPT chat API
+
+Sign in through **Open ChatGPT Chat…**. In **Developer API**, enable
+**Allow local clients to send chat to ChatGPT**. Copy the existing API key.
+Every client with that key can now send chat messages to OpenAI using your
+ChatGPT plan. Disable chat to remove that access. The same key continues to
+authorize speech. Previous separate chat keys no longer authorize requests.
+
+Use `GET /v1/models` for speech and cached chat models when chat is enabled.
+Speech discovery works without a cloud connection. After a restart, the
+combined list contains only speech until `GET /v1/chat/models` or the native
+chat window loads the signed-in account's catalog. The chat endpoint refreshes
+that catalog and fills the in-memory cache used by the combined list. Speech entries have
+`owned_by: tinyasr`; chat entries have `owned_by: openai`.
+
+Send JSON to `POST /v1/chat/completions` with `model`, `messages` and optional
+boolean `stream`. Text messages may use system, user or assistant roles.
+Include conversation history in each request. Other options, tools and nontext
+content are rejected. Streaming returns SSE chunks and a final `[DONE]`
+marker; interrupted streams may contain an error event instead.
+
+For the local tester, run `cd api-tester && npm ci && npm start` and open
+http://127.0.0.1:17892. Paste the shared key and load models in each section.
+Keys remain in page memory. The relay accepts only loopback targets and its own
+browser origin.

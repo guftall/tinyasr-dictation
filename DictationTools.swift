@@ -205,7 +205,7 @@ private struct RecordingActions: View {
                 Text(controls.message).font(.caption).multilineTextAlignment(.center).lineLimit(2)
                 HStack {
                     Button("Copy") { controls.copy?() }
-                    Button("Retry insertion") { controls.retry?() }
+                    if controls.canRetry { Button("Retry insertion") { controls.retry?() } }
                     Button("Dismiss") { controls.dismiss?() }
                 }
             } else {
@@ -285,7 +285,9 @@ final class RecordingControls: ObservableObject {
         warning = true
         keepOpenUntil = now + 3
     }
-    func recover(_ reason: String) {
+    private(set) var canRetry = true
+    func recover(_ reason: String, canRetry: Bool = true) {
+        self.canRetry = canRetry
         hide()
         recovering = true
         message = reason

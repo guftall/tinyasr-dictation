@@ -38,6 +38,7 @@ final class ModelLibrary: ObservableObject {
         if FileManager.default.fileExists(atPath: local.path) { return local }
         return Bundle.main.resourceURL!.appendingPathComponent("models/en-ru-uk.tzf")
     }
+    lazy var api = APIController(self)
     lazy var tools = DictationTools()
     @Published var alternate = UserDefaults.standard.string(forKey: "alternateModel") ?? "en-fa.tzf.gz" {
         didSet {
@@ -445,6 +446,7 @@ private struct TestComposer: NSViewRepresentable {
 
 struct LibraryWindow: View {
     @ObservedObject var library: ModelLibrary
+    @ObservedObject private var keys = DictationKeys.shared
     @State private var section = "Models"
     @State private var search = ""
     @State private var renaming: RemoteModel?
@@ -470,6 +472,7 @@ struct LibraryWindow: View {
                     navigation("Dictation", icon: "waveform.badge.mic")
                     navigation("Dictionary", icon: "book")
                     navigation("History", icon: "clock")
+                    navigation("Developer API", icon: "chevron.left.forwardslash.chevron.right")
                     navigation("Permissions", icon: "lock.shield")
                 }
                 Spacer()
@@ -535,13 +538,14 @@ struct LibraryWindow: View {
                 else if section == "Dictation" { dictation }
                 else if section == "History" { HistoryPage(tools: library.tools) }
                 else if section == "Dictionary" { DictionaryPage(tools: library.tools) }
+                else if section == "Developer API" { APIPage(api: library.api, library: library) }
                 else { permissions }
                 Divider()
                 HStack(spacing: 8) {
                     Circle().fill(library.engineBusy ? .orange : .green).frame(width: 7, height: 7)
                     Text(library.runtimeStatus).lineLimit(1)
                     Spacer()
-                    if section != "Test" { Text("Hold Fn to speak").foregroundStyle(.secondary) }
+                    if section != "Test" { Text("Hold \(keys.name(.talk)) to speak").foregroundStyle(.secondary) }
                 }.font(.caption).padding(14)
             }.background(Color(nsColor: .windowBackgroundColor))
         }.frame(minWidth: 860, minHeight: 580)
@@ -567,10 +571,11 @@ struct LibraryWindow: View {
     }
     private var subtitle: String {
         switch section {
+        case "Developer API": return "Transcribe files and live audio from other apps on this Mac."
         case "History": return "Find and copy recent dictations stored on this Mac."
         case "Dictionary": return "Set preferred spellings for names, phrases and technical terms."
         case "Models": return "Choose the languages you speak. Download once, dictate offline."
-        case "Test": return "Hold Fn or press Fn + Shift for hands-free dictation. Press any key to finish."
+        case "Test": return "Hold \(keys.name(.talk)) or press \(keys.name(.talk)) + \(keys.name(.lock)) for hands-free dictation. Press any key to finish."
         case "Dictation": return "Fine-tune recognition and the hold-to-talk shortcut."
         default: return "Allow microphone recording and text insertion into your apps."
         }
@@ -687,8 +692,39 @@ struct LibraryWindow: View {
                 }
                 Text("Changes apply to your next recording.").font(.caption).foregroundStyle(.secondary)
             }
+            Section("Keyboard shortcuts") {
+                ForEach(DictationKeys.Role.allCases, id: \.rawValue) { role in
+                    LabeledContent(role.title) {
+                        Menu(keys.name(role)) {
+                            ForEach(DictationKeys.groups.indices, id: \.self) { index in
+                                let group = DictationKeys.groups[index]
+                                Menu(group.0) {
+                                    ForEach(group.1, id: \.self) { code in
+                                        let conflicts = DictationKeys.Role.allCases.filter { other in
+                                            other != role && DictationKeys.physical(code).contains { keys.matches(other, $0) }
+                                        }
+                                        Button {
+                                            keys.assign(role, code)
+                                        } label: {
+                                            let title = DictationKeys.names[code]!
+                                            if keys.codes[role.rawValue] == code { Label(title, systemImage: "checkmark") }
+                                            else if let other = conflicts.first { Text(title + " · swap with " + other.title) }
+                                            else { Text(title) }
+                                        }.disabled(conflicts.count > 1)
+                                    }
+                                }
+                            }
+                        }.fixedSize()
+                    }
+                }
+                Text("Hold \(keys.name(.talk)) to speak. Tap \(keys.name(.lock)) while holding it to toggle hands-free. Press a typing key to finish.")
+                Text("TinyASR takes over the push-to-talk key in every app. Choose a key you don’t need for typing or other shortcuts. Key names use the US layout.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Restore default keys") { keys.save(DictationKeys.defaults) }
+                    .disabled(keys.codes == DictationKeys.defaults)
+            }
             Section("Second language") {
-                Picker("Control + Fn", selection: $library.alternate) {
+                Picker("\(keys.name(.second)) + \(keys.name(.talk))", selection: $library.alternate) {
                     Text("Off").tag("")
                     let installed = library.visibleModels(search: "").filter(library.installed)
                     if !library.alternate.isEmpty && !installed.contains(where: { $0.name == library.alternate }) {
@@ -707,11 +743,15 @@ struct LibraryWindow: View {
                     }
                 }
                 Text(library.alternateStatus).font(.caption).foregroundStyle(.secondary)
-                Text("Hold Control first, then press Fn. Add Shift for hands-free recording. Fn alone keeps your normal model.").font(.caption).foregroundStyle(.secondary)
+                if keys.isModifier(.second) {
+                    Text("Hold \(keys.name(.second)) first, then press \(keys.name(.talk)). Add \(keys.name(.lock)) for hands-free recording.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("Hold \(keys.name(.talk)) and immediately tap \(keys.name(.second)) before recording starts. Increase the hold delay if needed. Pressing \(keys.name(.second)) first types it normally.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Section("Hold to talk") {
-                LabeledContent("Push to talk", value: "Hold Fn, release to finish")
-                LabeledContent("Hands-free", value: "Fn + Shift, press any key to finish")
                 Slider(value: $holdDelay, in: 0.05...0.6, step: 0.05) { Text("Hold delay") }
                 Text("Start after \(Int(holdDelay * 1000)) milliseconds").font(.caption).foregroundStyle(.secondary)
                 Picker("Recording limit", selection: $recordingLimit) {
@@ -719,13 +759,13 @@ struct LibraryWindow: View {
                 }
             }
             Section("Mouse shortcut") {
-                Toggle("Use mouse Forward as Fn", isOn: $mouseForwardAsFn).toggleStyle(.switch)
+                Toggle("Use a mouse side button for dictation", isOn: $mouseForwardAsFn).toggleStyle(.switch)
                 if mouseForwardAsFn {
                     Picker("Side button", selection: $mouseButton) {
                         Text("Forward · button 4").tag(4)
                         ForEach([3, 5, 6, 7, 8], id: \.self) { number in Text("Button \(number)").tag(number) }
                     }
-                    Text("Hold to talk. Add Shift to lock or Control for the second language. The selected button replaces browser navigation while enabled.")
+                    Text("Hold to talk. Use the same hands-free and second language keys. The selected button replaces browser navigation while enabled.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -753,8 +793,8 @@ struct LibraryWindow: View {
     private var permissions: some View {
         VStack(alignment: .leading, spacing: 18) {
             permissionCard("Microphone", detail: "Capture speech for local recognition.", icon: "mic", allowed: library.microphone, pane: "Privacy_Microphone")
-            permissionCard("Accessibility", detail: "Listen for Fn and insert text into your focused app.", icon: "hand.point.up.left", allowed: library.accessibility, pane: "Privacy_Accessibility")
-            Text("After enabling Accessibility, the Fn shortcut reconnects automatically. No account or API key is required.")
+            permissionCard("Accessibility", detail: "Listen for dictation shortcuts and insert text into your focused app.", icon: "hand.point.up.left", allowed: library.accessibility, pane: "Privacy_Accessibility")
+            Text("After enabling Accessibility, the dictation shortcut reconnects automatically. No account or API key is required.")
                 .font(.callout).foregroundStyle(.secondary)
             Spacer()
         }.padding(26)

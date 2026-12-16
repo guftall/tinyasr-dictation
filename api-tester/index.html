@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TinyASR API tester</title>
+<style>
+*{box-sizing:border-box}
+body{margin:6vh auto;padding:0 18px;max-width:760px;background:#f4f6f8;color:#182b36;font:16px/1.5 system-ui}
+h1{font-size:28px;letter-spacing:-.8px;margin:0 0 20px}
+section{background:white;border:1px solid #dae1e5;border-radius:16px;padding:22px;margin-bottom:16px}
+.row{display:flex;flex-wrap:wrap;gap:14px;align-items:end}
+label{flex:1 1 190px;font-size:14px;font-weight:600;min-width:0}
+input,select,button{font:inherit;padding:10px 12px;border:1px solid #becbd1;border-radius:8px;background:white;color:inherit}
+input,select{width:100%;margin-top:5px;font-weight:400;height:44px}
+button{background:#086a62;color:white;border:0;cursor:pointer;font-size:15px;height:44px}
+button:disabled,select:disabled{opacity:.5;cursor:default}
+#stop{background:#b33139}
+p{font-size:14px;color:#526673;margin:12px 0}
+#status[role=alert]{color:#a12729}
+audio{width:100%;margin-top:16px}
+#text{white-space:pre-wrap;overflow-wrap:anywhere;min-height:145px;font-size:20px;line-height:1.75;margin-top:12px}
+#text:empty:before{content:'Your transcript will appear here.';color:#77858d;font-size:16px}
+</style>
+<h1>TinyASR API tester</h1>
+<section>
+<label>Local API URL<input id="base" value="http://127.0.0.1:17890/v1" spellcheck="false"></label>
+<label>API key<input id="key" type="password" autocomplete="off" placeholder="Paste your key"></label>
+<p>Copy the key from Developer API. This page won’t save it.</p>
+</section>
+<section>
+<h2>ChatGPT · Local chat API</h2>
+<p>Enable ChatGPT local API in TinyASR Developer API. The shared API key grants chat access when enabled. Sending a message uses your ChatGPT plan and sends the conversation to OpenAI.</p>
+<div class="row">
+<button id="chatconnect">Load chat models</button>
+<label>Chat model<select id="chatmodel" disabled></select></label>
+</div>
+<p id="chatstatus" role="status">Not connected.</p>
+<div id="messages" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto"></div>
+<label>Message<textarea id="chatdraft" rows="3" style="display:block;width:100%;font:inherit;margin:8px 0"></textarea></label>
+<div class="row">
+<label><input id="chatstream" type="checkbox" checked style="width:auto;height:auto"> Stream response</label>
+<button id="chatsend" disabled>Send</button>
+<button id="chatstop" disabled>Stop</button>
+<button id="chatreset">New chat</button>
+</div>
+</section>
+<section>
+<h2>Transcription</h2>
+<div class="row">
+<button id="connect">Connect</button>
+</div>
+<p id="status" role="status">Copy your key from Developer API. This page won’t save it.</p>
+<div class="row">
+<label>Model<select id="model" disabled></select></label>
+<label>Language<select id="language" disabled><option value="auto">Auto</option><option value="en">English</option><option value="fa">Persian · فارسی</option></select></label>
+</div>
+</section>
+<section>
+<div class="row">
+<button id="live" disabled>Start live</button>
+<button id="record" disabled>Record file</button>
+<button id="stop" disabled>Stop</button>
+<button id="send" disabled>Transcribe file</button>
+</div>
+<p>Live sends audio as you speak. For a file, stop recording, review the audio, then select Transcribe file.</p>
+<audio id="player" controls hidden></audio>
+<strong id="state" role="status">Ready</strong>
+</section>
+<section><strong>Transcript</strong><div id="text" dir="auto"></div></section>
+<script>
+const $ = id => document.getElementById(id)
+let ready = false, recording, current, models = []
+function controls(busy=false) {
+  for (const id of ['base','key','connect']) $(id).disabled = busy
+  for (const id of ['model','language','live','record']) $(id).disabled = busy || !ready
+  $('send').disabled = busy || !ready || !recording
+  $('stop').disabled = true
+}
+function statusMessage(message, error=false) {
+  $('status').role = error ? 'alert' : 'status'
+  $('status').textContent = message
+}
+function settings() {
+  return {base:$('base').value.trim(),key:$('key').value.trim()}
+}
+async function request(path, body) {
+  const {base,key} = settings()
+  const response = await fetch('/v1/'+path,{method:'POST',headers:{'X-Base':base,'X-Key':key},body})
+  const result = await response.json()
+  if (!response.ok) throw Error(result.error?.message || 'Request failed')
+  return result
+}
+function reset() {
+  ready = false
+  $('model').replaceChildren()
+  statusMessage('Connect to load installed models.')
+  controls()
+}
+$('base').oninput = $('key').oninput = reset
+async function discover(refresh) {
+  controls(true)
+  statusMessage('Checking model languages…')
+  try {
+    if (refresh) {
+      models = (await request('models')).data.filter(m => m.owned_by === 'tinyasr')
+      if (!models.length) throw Error('No installed models.')
+      $('model').replaceChildren(...models.map(m => new Option(m.name || m.id,m.id,false,m.default)))
+    }
+    const model = models.find(m => m.id === $('model').value)
+    model.languages ??= (await request('models/'+encodeURIComponent(model.id))).languages
+    for (const option of $('language').options)
+      option.disabled = option.value !== 'auto' && !model.languages.includes(option.value)
+    if ($('language').selectedOptions[0].disabled) $('language').value = 'auto'
+    ready = true
+    statusMessage('Connected · '+model.id+' · Unsupported languages are disabled.')
+  } catch (error) {
+    ready = false
+    statusMessage(error.message,true)
+  }
+  controls()
+  if (!ready && $('model').length) $('model').disabled = false
+}
+$('connect').onclick = () => discover(true)
+$('model').onchange = () => discover(false)
+function selection() {
+  return {model:$('model').value,language:$('language').value}
+}
+$('send').onclick = async () => {
+  controls(true)
+  $('state').textContent = 'Transcribing…'
+  $('text').textContent = ''
+  try {
+    const body = new FormData()
+    body.append('file',recording,'speech.wav')
+    for (const [k,v] of Object.entries(selection())) body.append(k,v)
+    $('text').textContent = (await request('audio/transcriptions',body)).text
+    $('state').textContent = 'File transcribed'
+  } catch (error) { $('state').textContent = error.message }
+  controls()
+}
+function wav(chunks,size) {
+  const header = new DataView(new ArrayBuffer(44))
+  const write = (offset,s) => [...s].forEach((c,i) => header.setUint8(offset+i,c.charCodeAt(0)))
+  write(0,'RIFF')
+  header.setUint32(4,size+36,true)
+  write(8,'WAVEfmt ')
+  header.setUint32(16,16,true)
+  header.setUint16(20,1,true)
+  header.setUint16(22,1,true)
+  header.setUint32(24,24000,true)
+  header.setUint32(28,48000,true)
+  header.setUint16(32,2,true)
+  header.setUint16(34,16,true)
+  write(36,'data')
+  header.setUint32(40,size,true)
+  return new Blob([header,...chunks],{type:'audio/wav'})
+}
+async function start(live) {
+  controls(true)
+  $('player').pause()
+  $('state').textContent = 'Starting microphone…'
+  $('text').textContent = ''
+  const run = current = {}
+  let ctx, mic, node, ws, timer, size = 0, stopping = false
+  const chunks = []
+  function release() {
+    node?.disconnect()
+    mic?.getTracks().forEach(t => t.stop())
+    if (ctx && ctx.state !== 'closed') ctx.close()
+  }
+  function finish(message) {
+    if (current !== run) return
+    current = null
+    clearTimeout(timer)
+    release()
+    ws?.close()
+    $('state').textContent = message
+    controls()
+  }
+  function send(event) { ws.send(JSON.stringify(event)) }
+  function stop() {
+    if (stopping || current !== run) return
+    stopping = true
+    $('stop').disabled = true
+    $('state').textContent = 'Finishing…'
+    node.port.postMessage('stop')
+    timer = setTimeout(() => finish('Timed out waiting for the result.'),120000)
+  }
+  function capture() {
+    clearTimeout(timer)
+    ctx.createMediaStreamSource(mic).connect(node).connect(ctx.destination)
+    $('state').textContent = live ? 'Listening live…' : 'Recording file…'
+    $('stop').disabled = false
+    $('stop').onclick = stop
+  }
+  try {
+    ctx = new AudioContext({sampleRate:24000})
+    await ctx.resume()
+    mic = await navigator.mediaDevices.getUserMedia({audio:{channelCount:1}})
+    mic.getAudioTracks()[0].onended = () => finish('Microphone disconnected.')
+    await ctx.audioWorklet.addModule('/capture.js')
+    if (current !== run) return
+    node = new AudioWorkletNode(ctx,'capture')
+    node.port.onmessage = ({data}) => {
+      if (current !== run) return
+      if (data === null) {
+        release()
+        if (!size) return finish('No audio captured.')
+        if (live) return send({type:'input_audio_buffer.commit'})
+        recording = wav(chunks,size)
+        const player = $('player')
+        if (player.src) URL.revokeObjectURL(player.src)
+        player.src = URL.createObjectURL(recording)
+        player.hidden = false
+        return finish('Recording ready')
+      }
+      if (size+data.byteLength > (live ? 1800*48000 : 25*1024*1024-44)) return stop()
+      size += data.byteLength
+      if (live) send({type:'input_audio_buffer.append',audio:btoa(String.fromCharCode(...new Uint8Array(data.buffer)))})
+      else chunks.push(data)
+      if (!stopping) $('state').textContent = (live?'Live':'Recording')+' · '+(size/48000).toFixed(1)+' s'
+    }
+    if (!live) return capture()
+    $('state').textContent = 'Opening live session…'
+    ws = new WebSocket('ws://'+location.host+'/live')
+    timer = setTimeout(() => finish('Session timed out.'),30000)
+    ws.onopen = () => send(settings())
+    ws.onclose = () => finish('Live connection closed.')
+    ws.onmessage = ({data}) => {
+      if (current !== run) return
+      const event = JSON.parse(data)
+      switch (event.type) {
+        case 'session.created':
+          send({type:'session.update',session:{type:'transcription',audio:{input:{
+            format:{type:'audio/pcm',rate:24000},transcription:selection(),turn_detection:null
+          }}}})
+          break
+        case 'session.updated': capture(); break
+        case 'conversation.item.input_audio_transcription.delta': $('text').textContent += event.delta; break
+        case 'conversation.item.input_audio_transcription.completed':
+          $('text').textContent = event.transcript
+          finish('Live transcription complete')
+          break
+        case 'error': finish(event.error.message)
+      }
+    }
+  } catch (error) { finish(error.message) }
+}
+$('record').onclick = () => start(false)
+$('live').onclick = () => start(true)
+
+let chatHistory = [], chatAbort = null, chatReady = false
+function chatStatus(text) { $('chatstatus').textContent = text }
+function chatHeaders() {
+  return {'X-Base':$('base').value.trim(), 'X-Key':$('key').value.trim()}
+}
+function renderChat() {
+  $('messages').replaceChildren(...chatHistory.map(m => {
+    const p = document.createElement('p')
+    p.textContent = m.role + ': ' + m.content
+    return p
+  }))
+  $('messages').scrollTop = $('messages').scrollHeight
+  $('chatsend').disabled = !chatReady || !!chatAbort
+  $('chatstop').disabled = !chatAbort
+  $('chatconnect').disabled = !!chatAbort
+  $('chatreset').disabled = !!chatAbort
+}
+function resetChatConnection() {
+  chatReady = false; $('chatmodel').replaceChildren(); $('chatmodel').disabled = true
+  chatStatus('Load chat models to connect.'); renderChat()
+}
+$('base').oninput = $('key').oninput = () => { reset(); resetChatConnection() }
+$('chatconnect').onclick = async () => {
+  try {
+    chatReady = false; renderChat()
+    const res = await fetch('/v1/chat/models',{method:'POST',headers:chatHeaders()})
+    const data = await res.json()
+    if (!res.ok) throw Error(data.error?.message || 'Connection failed')
+    $('chatmodel').replaceChildren(...data.data.map(m => new Option(m.name || m.id,m.id)))
+    chatReady = !!data.data.length; $('chatmodel').disabled = !chatReady
+    chatStatus(chatReady ? 'Connected.' : 'No models available.')
+  } catch (e) { chatStatus(e.message) }
+  renderChat()
+}
+$('chatreset').onclick = () => { chatHistory = []; renderChat(); chatStatus('New chat.') }
+$('chatstop').onclick = () => chatAbort?.abort()
+$('chatsend').onclick = async () => {
+  const content = $('chatdraft').value.trim()
+  if (!content || !chatReady || chatAbort) return
+  chatHistory.push({role:'user',content})
+  const messages = chatHistory.map(m => ({...m}))
+  const answer = {role:'assistant',content:''}
+  chatHistory.push(answer)
+  chatAbort = new AbortController(); renderChat()
+  $('chatdraft').value = ''; chatStatus('Responding…')
+  try {
+    const stream = $('chatstream').checked
+    const res = await fetch('/v1/chat/completions',{
+      method:'POST',headers:{...chatHeaders(),'Content-Type':'application/json'},
+      body:JSON.stringify({model:$('chatmodel').value,messages,stream}),signal:chatAbort.signal})
+    if (!res.ok) throw Error((await res.json()).error?.message || 'Chat failed')
+    if (!stream) answer.content = (await res.json()).choices[0].message.content
+    else {
+      const reader = res.body.getReader(), decoder = new TextDecoder()
+      let pending = '', doneEvent = false
+      while (true) {
+        const {value,done} = await reader.read()
+        if (done) break
+        pending += decoder.decode(value,{stream:true})
+        const lines = pending.split('\n'); pending = lines.pop()
+        for (const line of lines) {
+          if (!line.startsWith('data: ')) continue
+          const payload = line.slice(6).trim()
+          if (payload === '[DONE]') { doneEvent = true; continue }
+          const event = JSON.parse(payload)
+          if (event.error) throw Error(event.error.message)
+          answer.content += event.choices?.[0]?.delta?.content || ''
+          renderChat()
+        }
+      }
+      if (!doneEvent) throw Error('Stream ended before completion.')
+    }
+    chatStatus('Complete.')
+  } catch (e) { chatStatus(e.name === 'AbortError' ? 'Stopped.' : e.message) }
+  finally {
+    if (!answer.content) chatHistory.pop()
+    chatAbort = null; renderChat()
+  }
+}
+</script>
+</html>

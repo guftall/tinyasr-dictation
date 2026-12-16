@@ -7,6 +7,6 @@
 <key>CFBundleName</key><string>TinyASR Dictation</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>2.2.0</string>
-<key>CFBundleVersion</key><string>30</string>
+<key>CFBundleVersion</key><string>34</string>
 <key>NSMicrophoneUsageDescription</key><string>Record your dictation and transcribe it locally with TinyASR. Audio is never uploaded.</string>
 </dict></plist>
