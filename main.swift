@@ -237,8 +237,21 @@ private func selectBackwards(_ characters: Int) {
     for _ in 0..<characters { sendKey(123, flags: .maskShift) }
 }
 
+enum InsertionTiming {
+    case live, onFinish
+
+    init(bundleIdentifier: String?) {
+        self = bundleIdentifier == "app.zen-browser.zen" ? .onFinish : .live
+    }
+
+    func shouldInsert(isFinal: Bool) -> Bool {
+        self == .live || isFinal
+    }
+}
+
 // Owns one range, and stops immediately if the user edits or moves the caret.
 final class StreamingInsertion {
+    let timing: InsertionTiming
     private let originalAppPID: pid_t?
     private let t3Window: AXUIElement?
     private var backgroundPID: pid_t?
@@ -267,10 +280,12 @@ final class StreamingInsertion {
         let selection = selectedRange(element)
         var pid: pid_t = 0
         AXUIElementGetPid(element, &pid)
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        timing = InsertionTiming(bundleIdentifier: frontmost?.bundleIdentifier)
         // ChatGPT exposes a value and range, but its value after paste does not
         // reliably represent the visible composer. Use the keyboard path there.
         let keyboardApps = ["com.openai.chat", "com.openai.codex"]
-        let keyboardOnly = keyboardApps.contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "") ||
+        let keyboardOnly = keyboardApps.contains(frontmost?.bundleIdentifier ?? "") ||
             keyboardApps.contains(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? "")
         let valid = !keyboardOnly && value != nil && selection != nil && selection!.location >= 0 && selection!.length >= 0 && selection!.location + selection!.length <= (value! as NSString).length
         let role = attribute(element, kAXRoleAttribute) as? String ?? ""
@@ -281,7 +296,7 @@ final class StreamingInsertion {
         let initialValue = valid ? value! : ""
         let range = valid ? selection! : CFRange(location: 0, length: 0)
         // An embedded editor can belong to a helper process. Compare apps and fields separately.
-        originalAppPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        originalAppPID = frontmost?.processIdentifier
         if valid, pid == originalAppPID, role == kAXTextAreaRole,
            NSRunningApplication(processIdentifier: pid)?.bundleURL?.lastPathComponent == "T3 Code (Beta).app",
            let window = attribute(element, kAXWindowAttribute), CFGetTypeID(window) == AXUIElementGetTypeID() {
@@ -379,15 +394,15 @@ final class StreamingInsertion {
         let expected = expectedSelection
         return range.location == expected.location && range.length == expected.length
     }
-    func update(_ text: String) {
-        guard !stopped else { return }
+    func update(_ text: String, isFinal: Bool = false) {
+        guard !stopped, timing.shouldInsert(isFinal: isFinal) else { return }
         pending = text
         drain()
     }
     func finish(_ text: String, completion: @escaping () -> Void) {
         guard !stopped else { completion(); return }
         finishHandler = completion
-        update(text)
+        update(text, isFinal: true)
     }
     func cancel() {
         guard !stopped else { return }
@@ -420,6 +435,11 @@ final class StreamingInsertion {
     }
 
     func restore(completion: @escaping (Bool) -> Void) {
+        if timing == .onFinish && !hasInserted && !inFlight {
+            cancel()
+            completion(true)
+            return
+        }
         guard readableSelection, !stopped else { cancel(); completion(false); return }
         guard hasInserted || inFlight else { cancel(); completion(true); return }
         let original = (originalValue as NSString).substring(with: NSRange(location: originalRange.location, length: originalRange.length))
@@ -1195,8 +1215,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     private func listeningStatus() {
         controls.locked = shortcut.locked
+        let inputMode = insertion?.timing == .onFinish ? "Listening · inserts when finished" : "Streaming into input"
         let mode = library.testing ? "Listening" : insertionFailure != nil ? "Recording to clipboard" :
-            (buffering ? "Recording · return to original field" : "Streaming into input")
+            (buffering ? "Recording · return to original field" : inputMode)
         let hint = shortcut.locked ? "press any key to finish" :
             (library.testing && !testingWithFn ? "click Stop to finish" : "release to finish")
         statusItem.title = controls.paused ? "Paused · hover at the notch to resume" : "\(mode) · \(hint)"
@@ -1842,6 +1863,17 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--test-api",
     print("PASS: saved custom keys, swaps, sided modifiers, repeat suppression, function keys and forwarding")
 } else if CommandLine.arguments.contains("--test-composer") {
     _ = NSApplication.shared
+    let isFinalByUpdate: [Bool] = [false, false, true]
+    let zen: InsertionTiming = InsertionTiming(bundleIdentifier: "app.zen-browser.zen")
+    precondition(isFinalByUpdate.map(zen.shouldInsert(isFinal:)) == [false, false, true])
+    let liveTargets: [String?] = ["com.openai.codex", "org.mozilla.firefox", "", nil]
+    for bundleIdentifier in liveTargets {
+        let timing: InsertionTiming = InsertionTiming(bundleIdentifier: bundleIdentifier)
+        precondition(isFinalByUpdate.map(timing.shouldInsert(isFinal:)) == [true, true, true],
+                     "Expected live insertion for \(String(describing: bundleIdentifier))")
+    }
+    print("PASS: Zen defers insertion until release and other targets retain live insertion.")
+
     let suite = "TinyASR-language-test-" + UUID().uuidString
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
