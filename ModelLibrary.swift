@@ -79,6 +79,9 @@ final class ModelLibrary: ObservableObject {
     var startTest: (() -> Void)?
     var stopTest: (() -> Void)?
     private let preferences: UserDefaults
+    @Published var showMenuBarItem: Bool {
+        didSet { preferences.set(showMenuBarItem, forKey: "showMenuBarItem") }
+    }
     @Published private var customTitles: [String: String]
     func title(for model: RemoteModel) -> String { customTitles[model.name] ?? model.title }
     var selectedTitle: String {
@@ -137,6 +140,7 @@ final class ModelLibrary: ObservableObject {
     private let catalogURL = directory.appendingPathComponent("catalog.json")
     init(preferences: UserDefaults = .standard) {
         self.preferences = preferences
+        showMenuBarItem = preferences.object(forKey: "showMenuBarItem") as? Bool ?? true
         if let saved = preferences.dictionary(forKey: "modelLanguages") as? [String: String] {
             modelLanguages = saved
         } else {
@@ -769,10 +773,18 @@ struct LibraryWindow: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
+            Section("Menu bar") {
+                Toggle("Show ASR in the menu bar", isOn: $library.showMenuBarItem)
+                    .toggleStyle(.switch)
+                if !library.showMenuBarItem {
+                    Text("Open TinyASR again to return to settings.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
             Section("Recording indicator") {
                 Toggle("Show waveform beside the notch", isOn: $showRecordingWaveform)
                     .toggleStyle(.switch)
-                Text("Hover at the top center of the screen to pause, finish or cancel. Turning off the waveform shows a dot beside ASR.")
+                Text("Hover at the top center of the screen to pause, finish or cancel. With the waveform off, the menu bar item shows a recording dot when visible.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Live transcript below the notch") {

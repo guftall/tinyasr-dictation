@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import ApplicationServices
+import Combine
 import SwiftUI
 
 private let syntheticEventTag: Int64 = 0x54415352
@@ -865,6 +866,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let library = ModelLibrary()
     private var window: NSWindow?
     private var item: NSStatusItem!
+    private var menuBarVisibility: AnyCancellable?
     private let shortcut = FnShortcut()
     private let indicator = RecordingIndicator()
     private let transcriptOverlay = TranscriptOverlay()
@@ -925,6 +927,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         library.stopTest = { [weak self] in self?.stopTest() }
         library.onSelect = { [weak self] name, completion in self?.loadModel(name, completion: completion) }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        menuBarVisibility = library.$showMenuBarItem.assign(to: \NSStatusItem.isVisible, on: item)
         item.button?.title = "ASR"
         let menu = NSMenu()
         toggleItem.target = self
@@ -1109,7 +1112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func readyStatus() {
         guard toggleItem.isEnabled, microphone == nil, !starting, !finishing else { return }
         toggleItem.title = "Start streaming (hold \(DictationKeys.shared.name(.talk)))"
-        statusItem.title = shortcut.enabled ? "Ready · hold \(DictationKeys.shared.name(.talk)) to stream" : "Enable Accessibility in ASR menu"
+        statusItem.title = shortcut.enabled ? "Ready · hold \(DictationKeys.shared.name(.talk)) to stream" : "Enable Accessibility in Permissions"
         writeRuntimeStatus()
     }
     private func writeRuntimeStatus() {
@@ -1872,6 +1875,17 @@ if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--test-api",
     reset.selected = first
     precondition(reset.language == "en")
     print("PASS: language migration, independent models, relaunch, fallback and Automatic")
+    let otherSuite: String = "TinyASR-menu-test-" + UUID().uuidString
+    let otherDefaults: UserDefaults = UserDefaults(suiteName: otherSuite)!
+    defer { otherDefaults.removePersistentDomain(forName: otherSuite) }
+    precondition(library.showMenuBarItem)
+    library.showMenuBarItem = false
+    precondition(ModelLibrary(preferences: otherDefaults).showMenuBarItem)
+    let hidden: ModelLibrary = ModelLibrary(preferences: defaults)
+    precondition(!hidden.showMenuBarItem)
+    hidden.showMenuBarItem = true
+    precondition(ModelLibrary(preferences: defaults).showMenuBarItem)
+    print("PASS: menu bar visibility defaults, isolation and persistence after hiding and showing")
     let editor = NSTextView()
     library.composer = editor
     let clipboard = NSPasteboard.general.changeCount
